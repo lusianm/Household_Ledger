@@ -2,26 +2,29 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'common.dart';
 
-/// Both series and every month share one zero baseline and one scale.
+/// All series and months share one zero baseline and one scale.
 class MonthlyFlowChart extends StatelessWidget {
   final List<({int month, int income, int expense})> data;
   const MonthlyFlowChart(this.data, {super.key});
 
   @override
   Widget build(BuildContext context) {
-    final values = data.expand((e) => [e.income, e.expense]);
+    final values = data.expand(
+      (e) => [e.income, e.expense, e.income - e.expense],
+    );
     final high = values.fold<int>(0, math.max);
     final low = values.fold<int>(0, math.min);
     final span = math.max(1, high - low);
     const incomeColor = Color(0xff0087a8);
     const expenseColor = Color(0xffd27a24);
+    const remainingColor = Color(0xff577c48);
     Widget series(String label, int value, Color color) => Semantics(
       label: '$label ${money(value)}',
       child: ExcludeSemantics(
         child: Row(
           children: [
             SizedBox(
-              width: 32,
+              width: 58,
               child: Text(label, style: const TextStyle(fontSize: 12)),
             ),
             Expanded(
@@ -97,7 +100,7 @@ class MonthlyFlowChart extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const Text(
-          '수입과 지출을 같은 눈금으로 비교합니다. 금액은 환불을 반영한 실제 기록입니다.',
+          '남은 금액은 실제 수입에서 환불을 반영한 실제 지출을 뺀 값입니다.',
           style: TextStyle(fontSize: 12),
         ),
         const SizedBox(height: 12),
@@ -120,6 +123,8 @@ class MonthlyFlowChart extends StatelessWidget {
                       series('수입', row.income, incomeColor),
                       const SizedBox(height: 8),
                       series('지출', row.expense, expenseColor),
+                      const SizedBox(height: 8),
+                      series('남은 금액', row.income - row.expense, remainingColor),
                     ],
                   ),
                 ),
@@ -128,7 +133,7 @@ class MonthlyFlowChart extends StatelessWidget {
           ),
         if (low < 0)
           const Text(
-            '음수는 0선 왼쪽에 표시됩니다. 지출보다 환불이 크면 지출이 음수가 됩니다.',
+            '음수는 0선 왼쪽에 표시됩니다. 환불이 지출보다 많으면 지출도 음수가 됩니다.',
             style: TextStyle(fontSize: 12),
           ),
       ],

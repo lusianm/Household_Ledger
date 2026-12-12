@@ -43,7 +43,11 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(find.text('0원'), findsNWidgets(2));
+        expect(find.text('남은 금액'), findsNWidgets(5));
+        expect(find.text('0원'), findsNWidgets(3));
+        expect(find.text('1,200,000원'), findsOneWidget);
+        expect(find.text('-700,000원'), findsOneWidget);
+        expect(find.text('1,600,000원'), findsOneWidget);
         expect(find.text('-100,000원'), findsOneWidget);
         expect(find.text('3,500,000원'), findsNWidgets(2));
         expect(tester.takeException(), isNull);
