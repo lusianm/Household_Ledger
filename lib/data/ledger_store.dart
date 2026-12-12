@@ -740,8 +740,13 @@ class LedgerStore {
     // Same-day order mirrors the list; opening balances precede other entries.
     final data = query(
       '''
-      WITH timed AS (
+      WITH recorded AS (
+        SELECT t.*, json_extract(a.body, '\$.time') AS recorded_time
+        FROM transactions t LEFT JOIN aggregates a ON a.kind='entry' AND a.id=t.id
+      ), timed AS (
         SELECT *, CASE
+          WHEN length(recorded_time)=5 THEN recorded_time || ':00'
+          WHEN recorded_time IS NOT NULL THEN recorded_time
           WHEN substr(memo,1,2) <= '23'
             AND substr(memo,1,8) GLOB '[0-2][0-9]:[0-5][0-9]:[0-5][0-9]'
             AND substr(memo,9,1) IN ('', ' ')
@@ -751,7 +756,7 @@ class LedgerStore {
             AND substr(memo,6,1) IN ('', ' ')
           THEN substr(memo,1,5) || ':00'
           ELSE '' END AS sort_time
-        FROM transactions
+        FROM recorded
       ), running AS (
         SELECT t.*, p.account_id, p.delta,
           SUM(p.delta) OVER (
@@ -835,7 +840,8 @@ class LedgerStore {
         .where(
           (e) =>
               search.isEmpty ||
-              '${e['memo']} ${allocations(e['id'] as String)}'.contains(search),
+              '${e['sort_time']} ${e['memo']} ${allocations(e['id'] as String)}'
+                  .contains(search),
         )
         .toList();
   }

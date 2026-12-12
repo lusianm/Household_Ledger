@@ -104,6 +104,7 @@ class FileConnection {
       final patch = op['set'] as Json;
       const fields = {
         'date',
+        'time',
         'memo',
         'amount',
         'type',
@@ -185,6 +186,7 @@ class FileConnection {
           account: account,
           destination: type == 'transfer' ? destination : null,
           on: patch['date'] as String? ?? old['date'] as String,
+          time: patch['time'] as String? ?? old['time'] as String?,
           memo: patch['memo'] as String? ?? old['memo'] as String,
           allocations: category.isEmpty
               ? []

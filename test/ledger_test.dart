@@ -191,6 +191,59 @@ void main() {
     expect(other.entries(account: bank), entries);
   });
   test(
+    'explicit transaction times override legacy memo times and round-trip',
+    () {
+      final bank = service.saveAccount(
+        name: '시간 통장',
+        opening: 1000000,
+        opened: '2025-12-31',
+      );
+      Json purchase(String time, String memo) => service.makeEntry(
+        type: 'expense',
+        amount: 90000,
+        account: bank,
+        on: '2026-01-12',
+        time: time,
+        memo: memo,
+        allocations: [service.allocation(90000, '기타')],
+      );
+      final first = purchase('23:59', '07:00 구매');
+      final second = purchase('00:00', '22:00 구매');
+      service.saveEntry(first);
+      service.saveEntry(second);
+      var entries = store.entries(period: '2026-01', account: bank);
+      expect(entries.map((e) => e['id']), [first['id'], second['id']]);
+      expect(entries.map((e) => rows(e['balances']).single['balance_after']), [
+        820000,
+        910000,
+      ]);
+      expect(store.entries(search: '23:59').single['id'], first['id']);
+
+      service.saveEntry({...first, 'time': ''});
+      entries = store.entries(period: '2026-01', account: bank);
+      expect(entries.map((e) => e['id']), [second['id'], first['id']]);
+      expect(entries.map((e) => e['sort_time']), ['00:00:00', '']);
+      expect(peer().entries(period: '2026-01', account: bank), entries);
+      expect(
+        () => service.saveEntry({...first, 'time': '24:00'}),
+        throwsA(isA<LedgerException>()),
+      );
+
+      final interchange = Interchange(service);
+      for (final (extension, bytes) in [
+        ('csv', interchange.csvBytes()),
+        ('xlsx', interchange.excelBytes()),
+      ]) {
+        final result = interchange.preview(bytes, extension);
+        expect(result.map((row) => row.action), ['변경 없음', '변경 없음']);
+        expect(
+          {for (final row in result) row.entry!['id']: row.entry!['time']},
+          {first['id']: '', second['id']: '00:00'},
+        );
+      }
+    },
+  );
+  test(
     'running balances use actual cash for settlements refunds and debts',
     () {
       final bank = service.saveAccount(

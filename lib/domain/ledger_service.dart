@@ -133,6 +133,7 @@ class LedgerService {
     required String account,
     String? destination,
     required String on,
+    String? time,
     String memo = '',
     List<Json> allocations = const [],
     List<Json> shares = const [],
@@ -149,6 +150,7 @@ class LedgerService {
     return {
       'id': id ?? uuid.v4(),
       'date': on,
+      'time': ?time,
       'type': type,
       'amount': amount,
       'memo': memo,

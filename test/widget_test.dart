@@ -338,7 +338,7 @@ void main() {
     });
   }
   testWidgets(
-    'draft survives fold resize and save stores selected category plus memo',
+    'draft survives fold resize and saves category, memo and 24-hour time',
     (tester) async {
       tester.view.physicalSize = const Size(690, 820);
       tester.view.devicePixelRatio = 1;
@@ -349,6 +349,22 @@ void main() {
       await tester.tap(find.text('내역 추가'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField).first, '12a000원');
+      await tester.tap(find.text('시간 선택 (선택 사항)'));
+      await tester.pumpAndSettle();
+      final picker = find.byType(TimePickerDialog);
+      final pickerContext = tester.element(picker);
+      expect(MediaQuery.alwaysUse24HourFormatOf(pickerContext), isTrue);
+      final clockFields = find.descendant(
+        of: picker,
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(clockFields.first, '23');
+      await tester.enterText(clockFields.last, '59');
+      await tester.tap(
+        find.text(MaterialLocalizations.of(pickerContext).okButtonLabel).last,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('시간  23:59'), findsOneWidget);
       await tester.tap(find.text('대분류').last);
       await tester.pumpAndSettle();
       await tester.tap(find.text('식비').last);
@@ -365,13 +381,12 @@ void main() {
       await tester.tap(find.text('저장'));
       await tester.pumpAndSettle();
       expect(find.byType(EntryEditor), findsNothing);
-      expect(
-        store.all('entry').where((e) => e['memo'] == '점심').single['amount'],
-        12000,
-      );
+      final entry = store.all('entry').singleWhere((e) => e['memo'] == '점심');
+      expect(entry['amount'], 12000);
+      expect(entry['time'], '23:59');
       expect(store.local('entry_draft'), isNull);
       expect(find.text('전체 내역'), findsOneWidget);
-      expect(find.textContaining('${today()} · 점심'), findsOneWidget);
+      expect(find.textContaining('${today()} 23:59 · 점심'), findsOneWidget);
       expect(find.textContaining('방금 저장'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },

@@ -41,6 +41,7 @@ class Interchange {
     '소분류',
     '메모',
     '가져오기키',
+    '시간',
   ];
   String _account(String id) =>
       service.store.get('account', id)?['name'] as String? ?? id;
@@ -71,6 +72,7 @@ class Interchange {
         a?['subcategory_name'] ?? '',
         e['memo'],
         e['import_key'] ?? '',
+        e['time'] ?? '',
       ]);
     }
     return result;
@@ -242,6 +244,13 @@ class Interchange {
               if (v is DateTimeCellValue) {
                 return day(DateTime(v.year, v.month, v.day));
               }
+              if (v is TimeCellValue) {
+                return clockTime(
+                  v.hour,
+                  v.minute,
+                  v.second == 0 ? null : v.second,
+                );
+              }
               if (v is FormulaCellValue) return '#수식은 값으로 바꿔 주세요';
               if (v is DoubleCellValue && v.value == v.value.roundToDouble()) {
                 return v.value.toInt().toString();
@@ -350,6 +359,13 @@ class Interchange {
             : rows(existing['allocations']).firstOrNull;
         final sameCategory =
             existing?['type'] == type && oldAllocation?['category_name'] == cat;
+        final inputTime = cell('시간').trim();
+        final oldTime = existing?['time'] as String?;
+        final time = !columns.contains('시간')
+            ? oldTime
+            : inputTime.isEmpty && oldTime == null
+            ? null
+            : inputTime;
         final entry = service.makeEntry(
           id: id.isEmpty ? null : id,
           type: type!,
@@ -357,6 +373,7 @@ class Interchange {
           account: matchAccount(cell('계좌')),
           destination: type == 'transfer' ? matchAccount(cell('도착계좌')) : null,
           on: cell('날짜').trim(),
+          time: time,
           memo: cell('메모'),
           allocations: type == 'transfer' && cat.trim().isEmpty
               ? []

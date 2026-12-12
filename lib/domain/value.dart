@@ -36,6 +36,21 @@ int parseMoney(String text, {bool signed = false}) {
 String day(DateTime value) =>
     '${value.year.toString().padLeft(4, '0')}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')}';
 String today() => day(DateTime.now().toUtc().add(const Duration(hours: 9)));
+const _clockPattern = r'(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?';
+final _clock = RegExp('^$_clockPattern\$');
+final _memoClock = RegExp('^($_clockPattern)(?= |\$)');
+
+String? memoTime(String memo) => _memoClock.firstMatch(memo)?.group(1);
+
+bool validEntryTime(Object? time) =>
+    time is String && (time.isEmpty || _clock.stringMatch(time) == time);
+
+String clockTime(int hour, int minute, [int? second]) => [
+  hour,
+  minute,
+  ?second,
+].map((part) => part.toString().padLeft(2, '0')).join(':');
+
 DateTime date(String value) {
   final result = DateTime.tryParse(value);
   require(

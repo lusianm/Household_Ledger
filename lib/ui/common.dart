@@ -140,6 +140,20 @@ Future<String?> pickDay(
   return selected == null ? null : day(selected);
 }
 
+String transactionDateTime(Json entry) {
+  final time = entry['sort_time'] as String? ?? '';
+  if (time.isEmpty) return entry['date'] as String;
+  return '${entry['date']} ${time.endsWith(':00') ? time.substring(0, 5) : time}';
+}
+
+String transactionMemo(Json entry) {
+  final memo = entry['memo'] as String? ?? '';
+  final legacyTime = memoTime(memo);
+  return legacyTime == null
+      ? memo
+      : memo.substring(legacyTime.length).trimLeft();
+}
+
 class ExpenseChart extends StatelessWidget {
   final List<(String, int)> data;
   final ValueChanged<String>? onSelect;

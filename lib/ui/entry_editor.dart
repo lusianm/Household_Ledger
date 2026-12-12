@@ -42,6 +42,7 @@ class _EntryEditorState extends State<EntryEditor> {
   bool get persistent => widget.existing == null && widget.ruleId == null;
   String get type => draft['type'] as String;
   bool get recurring => draft['recurring'] == true;
+  String? get transactionTime => draft['time'] as String?;
   List<Json> get accounts => widget.app.store
       .all('account')
       .where((a) => a['archived'] != true || widget.existing != null)
@@ -77,6 +78,7 @@ class _EntryEditorState extends State<EntryEditor> {
         'amount': '${e['amount']}',
         'memo': e['memo'],
         'date': e['date'] ?? e['start'],
+        'time': e['time'] ?? memoTime(e['memo'] as String? ?? ''),
         'account': e['account'] ?? rows(e['postings']).firstOrNull?['account'],
         'destination':
             e['destination'] ??
@@ -140,6 +142,29 @@ class _EntryEditorState extends State<EntryEditor> {
 
   List<(String, String)> accountOptions() =>
       accounts.map((a) => (a['id'] as String, a['name'] as String)).toList();
+
+  Future<void> pickTime() async {
+    final saved = transactionTime?.split(':');
+    final initial = saved == null || saved.length < 2
+        ? TimeOfDay.fromDateTime(
+            DateTime.now().toUtc().add(const Duration(hours: 9)),
+          )
+        : TimeOfDay(hour: int.parse(saved[0]), minute: int.parse(saved[1]));
+    final selected = await showTimePicker(
+      context: context,
+      initialTime: initial,
+      initialEntryMode: TimePickerEntryMode.input,
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(alwaysUse24HourFormat: true),
+        child: child!,
+      ),
+    );
+    if (mounted && selected != null) {
+      final chosen = clockTime(selected.hour, selected.minute);
+      if (transactionTime?.startsWith(chosen) != true) update('time', chosen);
+    }
+  }
+
   Future<void> save() async {
     setState(() {
       saving = true;
@@ -257,6 +282,7 @@ class _EntryEditorState extends State<EntryEditor> {
             account: account!,
             destination: draft['destination'] as String?,
             on: on,
+            time: transactionTime,
             memo: memo.text,
             allocations: type == 'transfer' && catName == null ? [] : [alloc],
             shares: shares,
@@ -400,6 +426,30 @@ class _EntryEditorState extends State<EntryEditor> {
               icon: const Icon(Icons.calendar_today_outlined),
               label: Text('${recurring ? '첫 적용일' : '날짜'}  ${draft['date']}'),
             ),
+            if (!recurring &&
+                type != 'debt' &&
+                (type != 'income' || draft['receipt'] != true))
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: pickTime,
+                      icon: const Icon(Icons.schedule_outlined),
+                      label: Text(
+                        transactionTime?.isNotEmpty == true
+                            ? '시간  $transactionTime'
+                            : '시간 선택 (선택 사항)',
+                      ),
+                    ),
+                  ),
+                  if (transactionTime?.isNotEmpty == true)
+                    IconButton(
+                      tooltip: '시간 지우기',
+                      onPressed: () => update('time', ''),
+                      icon: const Icon(Icons.clear),
+                    ),
+                ],
+              ),
             if (type == 'debt') ...[
               selectField('종류', draft['direction'] as String, [
                 ('lent', '빌려준 돈'),

@@ -106,12 +106,18 @@ void main() {
   test('category changes preserve identity and amounts', () async {
     request = jsonEncode(
       batch([
-        operation(entry, {'category': '식비', 'subcategory': '간식'}),
+        operation(entry, {
+          'category': '식비',
+          'subcategory': '간식',
+          'time': '07:30',
+        }),
       ]),
     );
     await connection.poll();
     final e = store.get('entry', entry)!;
     expect(e['amount'], 36730);
+    expect(e['time'], '07:30');
+    expect(e['memo'], '20:14 카카오페이');
     expect(rows(e['allocations']).single['category_name'], '식비');
     expect(rows(e['allocations']).single['subcategory_name'], '간식');
     expect(store.balance(bank), 963270);

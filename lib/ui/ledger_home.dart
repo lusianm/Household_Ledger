@@ -670,6 +670,14 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
         : alloc.isEmpty
         ? (typeLabels[t['type']] ?? '내역')
         : entryLabel({'type': t['type'], 'allocations': alloc});
+    final subtitle = [
+      transactionDateTime(t),
+      if (isGroup)
+        t['amount'] == 0 ? '차액 없음' : (incoming ? '순수입' : '순지출')
+      else
+        transactionMemo(t),
+      if (!isGroup && group != null) '정산: ${group['name']}',
+    ].where((part) => part.isNotEmpty).join(' · ');
     return LayoutBuilder(
       builder: (context, constraints) => ListTile(
         key: ValueKey('transaction/${t['id']}'),
@@ -700,11 +708,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              '${t['date']} · ${isGroup ? (t['amount'] == 0
-                        ? '차액 없음'
-                        : incoming
-                        ? '순수입'
-                        : '순지출') : t['memo'] ?? ''}${!isGroup && group != null ? ' · 정산: ${group['name']}' : ''}',
+              subtitle,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 12),
@@ -840,7 +844,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
         money(t['amount'] as int),
         style: const TextStyle(fontSize: 30, fontWeight: FontWeight.bold),
       ),
-      Text(t['date'] as String),
+      Text(transactionDateTime(t)),
       if (e != null) ...[
         for (final p in rows(e['postings']))
           Text(
@@ -851,7 +855,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
             '${a['category_name']} / ${a['subcategory_name'] ?? '—'} · ${money(a['amount'] as int)}',
           ),
       ],
-      if ((t['memo'] as String? ?? '').isNotEmpty) Text(t['memo'] as String),
+      if (transactionMemo(t).isNotEmpty) Text(transactionMemo(t)),
       if (primary) ...[
         if (e['rule'] != null)
           const Text('정기 내역에서 생성되었습니다. 삭제하면 해당 회차는 다시 생성하지 않습니다.'),

@@ -203,6 +203,10 @@ void _entry(Json d) {
   );
   positiveMoney(d['amount']);
   date(d['date'] as String);
+  require(
+    !d.containsKey('time') || validEntryTime(d['time']),
+    '시간은 24시간제 HH:mm 또는 HH:mm:ss 형식으로 입력해 주세요.',
+  );
   require(d['memo'] is String, '메모 형식을 확인해 주세요.');
   final posts = rows(d['postings']),
       allocations = rows(d['allocations']),

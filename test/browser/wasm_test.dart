@@ -147,7 +147,7 @@ void main() {
     expect(store.all('account').single['name'], '생활비 통장');
   });
   test(
-    'browser orders imported times newest first and balances oldest first',
+    'browser orders explicit and imported transaction times and computes running balances',
     () {
       final store = LedgerStore.memory();
       addTearDown(store.close);
@@ -157,7 +157,11 @@ void main() {
         opening: 1000,
         opened: '2026-01-01',
       );
-      for (final (id, memo) in [('a', '09:00 첫 거래'), ('z', '20:00 마지막 거래')]) {
+      for (final (id, memo, time) in [
+        ('a', '09:00 첫 거래', null),
+        ('z', '20:00 기존 거래', null),
+        ('b', '08:00 시간 변경', '23:45'),
+      ]) {
         service.saveEntry(
           service.makeEntry(
             id: id,
@@ -166,15 +170,16 @@ void main() {
             account: account,
             on: '2026-01-01',
             memo: memo,
+            time: time,
             allocations: [service.allocation(100, '기타')],
           ),
         );
       }
       final entries = store.entries(account: account);
-      expect(entries.map((e) => e['id']), ['z', 'a', 'opening:$account']);
+      expect(entries.map((e) => e['id']), ['b', 'z', 'a', 'opening:$account']);
       expect(
         entries.map((e) => (e['balances'] as List).single['balance_after']),
-        [1200, 1100, 1000],
+        [1300, 1200, 1100, 1000],
       );
     },
   );
