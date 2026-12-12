@@ -733,7 +733,10 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        await tester.enterText(find.widgetWithText(TextField, '금액'), '50000');
+        await tester.enterText(
+          find.widgetWithText(TextField, recurring ? '예상 금액' : '금액'),
+          '50000',
+        );
         await tester.tap(find.text('도착 계좌').last);
         await tester.pumpAndSettle();
         await tester.tap(find.text('정기 적금').last);
@@ -755,17 +758,73 @@ void main() {
           find.widgetWithText(TextField, '메모 (선택)'),
           '분류 이동 테스트',
         );
+        if (recurring) {
+          final cycle = find.ancestor(
+            of: find.text('반복 주기'),
+            matching: find.byType(DropdownButtonFormField<String>),
+          );
+          await tester.ensureVisible(cycle);
+          await tester.tap(cycle);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('직접 설정').last);
+          await tester.pumpAndSettle();
+          final interval = find.widgetWithText(TextFormField, '반복 간격');
+          await tester.ensureVisible(interval);
+          await tester.enterText(interval, '2');
+          final unit = find.ancestor(
+            of: find.text('간격 단위'),
+            matching: find.byType(DropdownButtonFormField<String>),
+          );
+          await tester.ensureVisible(unit);
+          await tester.tap(unit);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('주마다').last);
+          await tester.pumpAndSettle();
+        }
         await tester.ensureVisible(find.text('저장'));
         await tester.tap(find.text('저장'));
         await tester.pumpAndSettle();
+        if (recurring) {
+          expect(
+            store.all('entry').where((e) => e['memo'] == '분류 이동 테스트'),
+            isEmpty,
+          );
+          final occurrence = app.service
+              .availableOccurrences(
+                type: 'transfer',
+                account: 'bank',
+                destination: 'saving',
+                on: today(),
+              )
+              .first;
+          expect(occurrence.on, today());
+          expect(occurrence.revision['interval'], 2);
+          expect(occurrence.revision['interval_unit'], 'week');
+          expect(occurrence.revision['subcategory_name'], '적금');
+          await tester.pumpWidget(const SizedBox());
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Scaffold(
+                body: EntryEditor(app: app, occurrence: occurrence),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(find.text('정기 회차 연결'), findsOneWidget);
+          await tester.enterText(find.widgetWithText(TextField, '금액'), '52000');
+          await tester.ensureVisible(find.text('저장'));
+          await tester.tap(find.text('저장'));
+          await tester.pumpAndSettle();
+        }
         final entry = store
             .all('entry')
             .singleWhere((e) => e['memo'] == '분류 이동 테스트');
         expect(rows(entry['allocations']).single['category_name'], '저축');
         expect(rows(entry['allocations']).single['subcategory_name'], '적금');
         if (recurring) {
-          final rule = store.get('rule', entry['rule'] as String)!;
-          expect(rows(rule['revisions']).last['subcategory_name'], '적금');
+          expect(entry['amount'], 52000);
+          expect(entry['scheduled_on'], today());
+          expect(entry['occurrence_linked'], isTrue);
         }
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox());

@@ -75,7 +75,6 @@ class AppController extends ChangeNotifier {
       : '기기에 저장됨';
   void initialize() {
     service.seedCategories();
-    service.generateDue();
     if (kIsWeb) {
       _connectionTimer ??= Timer.periodic(
         const Duration(seconds: 3),
@@ -185,7 +184,6 @@ class AppController extends ChangeNotifier {
     final initial = !_started;
     _started = true;
     try {
-      service.generateDue();
       await flush();
       if (initial) await sync();
       _notify();
@@ -216,9 +214,6 @@ class AppController extends ChangeNotifier {
       final folder = await drive.folder(store.local('drive_folder_id')!);
       store.setLocal('drive_folder_name', folder['name'] as String);
       await SyncEngine(store, drive).synchronize();
-      if (service.generateDue() > 0) {
-        await SyncEngine(store, drive).synchronize();
-      }
       await flush();
     } catch (e) {
       syncError = '$e';
@@ -250,7 +245,6 @@ class AppController extends ChangeNotifier {
       ]) {
         store.removeLocal(key);
       }
-      service.generateDue();
       await flush();
       _notify();
     } finally {

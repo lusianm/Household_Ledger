@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../platform/device.dart' as device;
 import '../app_controller.dart';
 import '../data/interchange.dart';
+import '../domain/recurrence.dart';
 import '../domain/value.dart';
 import '../sync/drive_sync.dart';
 import 'common.dart';
@@ -77,6 +78,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
     bool copy = false,
     Json? existing,
     String? ruleId,
+    RecurringOccurrence? occurrence,
   }) async {
     final editingInLedger =
         tab == 1 && existing != null && !copy && !recurring && ruleId == null;
@@ -86,12 +88,15 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
       builder: (_) => EntryEditor(
         app: app,
         initialType: type,
-        initialDate: month == monthOf(today()) ? today() : '$month-01',
+        initialDate: occurrence != null || month == monthOf(today())
+            ? today()
+            : '$month-01',
         initialAccount: tab == 1 ? accountFilter : null,
         recurring: recurring,
         copy: copy,
         existing: existing,
         ruleId: ruleId,
+        occurrence: occurrence,
       ),
     );
     if (!mounted || result == null) return;
@@ -550,7 +555,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
               },
             ),
             const Text(
-              '지난 회차는 실제 기록, 오늘 이후 회차는 정기 일정의 예상 금액입니다. '
+              '연결된 정기 회차는 실제 금액, 이번 달 이후 미연결 회차는 예상 금액입니다. '
               '고정비는 정기 규칙과 연결된 지출만 포함합니다. '
               '운용 가능 금액은 수입에서 고정비를 뺀 금액이며 생활비·계좌 이동 전 기준입니다.',
               style: TextStyle(fontSize: 12),
@@ -858,7 +863,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
       if (transactionMemo(t).isNotEmpty) Text(transactionMemo(t)),
       if (primary) ...[
         if (e['rule'] != null)
-          const Text('정기 내역에서 생성되었습니다. 삭제하면 해당 회차는 다시 생성하지 않습니다.'),
+          Text('정기 회차 ${e['scheduled_on'] ?? e['date']}에 연결된 내역입니다.'),
         for (final s in rows(e['shares']))
           Text(
             '${s['person']} · 남은 정산 ${money(app.service.remainingShare(e, s))}',
@@ -1623,7 +1628,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
             totals['expected_regular_expense']!,
       ),
       const Text(
-        '지나간 회차는 실제 기록된 금액만 합산합니다. 이후 회차는 현재 정기 일정으로 계산합니다.',
+        '연결된 회차는 실제 금액, 이번 달 이후 미연결 회차는 예상 금액으로 계산합니다.',
         style: TextStyle(fontSize: 12),
       ),
     ]);
@@ -1633,62 +1638,30 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
     final year = month.substring(0, 4);
     final period = recurringAnnual ? year : month;
     final totals = app.service.plannedFlow(year);
-    final items = <Json>[
-      for (final e in app.store.all('entry'))
-        if (e['rule'] != null && (e['date'] as String).startsWith(period))
-          {...e, 'actual': true},
-    ];
-    final known = app.store.events
-        .where((e) => e['kind'] == 'entry' && e['data']['rule'] != null)
-        .map(
-          (e) =>
-              '${e['data']['rule']}/${e['data']['scheduled_on'] ?? e['data']['date']}',
-        )
-        .toSet();
-    final end = recurringAnnual
-        ? '$year-12-31'
-        : day(
-            DateTime.utc(int.parse(year), int.parse(month.substring(5)) + 1, 0),
-          );
-    for (final rule in app.store.all('rule')) {
-      if (app.store.conflicts.containsKey('rule/${rule['id']}')) continue;
-      for (final (r, on) in app.service.dueDates(rule, end)) {
-        if (on.startsWith(period) &&
-            on.compareTo(today()) > 0 &&
-            !known.contains('${rule['id']}/$on')) {
-          items.add({...r, 'rule': rule['id'], 'date': on, 'actual': false});
-        }
-      }
-    }
+    final items = app.service.recurringItems(period);
     final annualized = recurringAnnual && !recurringFromStart;
     if (annualized) {
       items.clear();
       for (final rule in app.store.all('rule')) {
         if (app.store.conflicts.containsKey('rule/${rule['id']}')) continue;
-        final revisions =
-            rows(rule['revisions'])
-                .where(
-                  (r) =>
-                      (r['effective'] as String).compareTo('$year-12-31') <= 0,
-                )
-                .toList()
-              ..sort(
-                (a, b) => (a['effective'] as String).compareTo(
-                  b['effective'] as String,
-                ),
-              );
-        if (revisions.isEmpty) continue;
-        final r = revisions.last;
-        if (r['end'] != null &&
-            (r['end'] as String).compareTo('$year-01-01') < 0) {
-          continue;
-        }
-        final count = r['cycle'] == 'monthly' ? 12 : 1;
-        for (var i = 0; i < count; i++) {
+        final r = rows(rule['revisions'])
+            .where(
+              (r) => (r['effective'] as String).compareTo('$year-12-31') <= 0,
+            )
+            .lastOrNull;
+        if (r == null) continue;
+        final stop = rule['ended_on'] as String?;
+        final stops = [
+          '$year-12-31',
+          ?r['end'] as String?,
+          if (stop != null) day(date(stop).subtract(const Duration(days: 1))),
+        ]..sort();
+        for (final on in recurrenceDates(r, '$year-01-01', stops.first)) {
           items.add({
             ...r,
             'rule': rule['id'],
-            'date': '$year-${(i + 1).toString().padLeft(2, '0')}-01',
+            'date': on,
+            'scheduled_on': on,
             'actual': false,
           });
         }
@@ -1699,7 +1672,10 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
             .fold<int>(0, (sum, item) => sum + (item['amount'] as int));
       }
     }
-    items.sort((a, b) => (a['date'] as String).compareTo(b['date'] as String));
+    items.sort(
+      (a, b) =>
+          (a['scheduled_on'] as String).compareTo(b['scheduled_on'] as String),
+    );
     final annualGroups = <String, List<Json>>{};
     for (final item in items) {
       annualGroups.putIfAbsent(item['rule'] as String, () => []).add(item);
@@ -1720,7 +1696,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
             Text(
               annualized
                   ? '12개월 환산 · 해당 연도 마지막 설정 금액 기준 (실제 내역과 별도)'
-                  : '지난 회차는 실제 기록 · 앞으로의 회차는 예상',
+                  : '연결한 회차는 실제 금액 · 이번 달 이후 미연결 회차는 예상 금액',
               style: const TextStyle(fontSize: 12),
             ),
           ]),
@@ -1755,7 +1731,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
                   subtitle: Text(
                     recurringFromStart
                         ? '시작·종료일을 반영한 실제 금액과 남은 예상 금액'
-                        : '월 정기금액 × 12개월 · 연 정기금액 × 1회',
+                        : '반복 간격에 따라 해당 연도 예정 횟수로 환산',
                   ),
                   value: recurringFromStart,
                   onChanged: (value) =>
@@ -1785,22 +1761,29 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
                             ? item['memo'] as String
                             : '정기 ${typeLabels[item['type']]}',
                       ),
-                      subtitle: Text(
-                        '${item['date']} · ${item['actual'] == true ? '실제' : '예상'} · ${typeLabels[item['type']]}',
-                      ),
+                      subtitle: Text(recurringItemDetails(item)),
                       trailing: Text(
                         money(item['amount'] as int),
                         style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
-                      onTap: item['actual'] != true
-                          ? null
-                          : () {
-                              final entry = app.store
-                                  .entries()
-                                  .where((e) => e['id'] == item['id'])
-                                  .firstOrNull;
-                              if (entry != null) openEntry(entry);
-                            },
+                      onTap: () {
+                        if (item['actual'] != true) {
+                          add(
+                            type: item['type'] as String,
+                            occurrence: (
+                              ruleId: item['rule'] as String,
+                              revision: item,
+                              on: item['scheduled_on'] as String,
+                            ),
+                          );
+                          return;
+                        }
+                        final entry = app.store
+                            .entries()
+                            .where((e) => e['id'] == item['id'])
+                            .firstOrNull;
+                        if (entry != null) openEntry(entry);
+                      },
                     ),
                   ),
               ExpansionTile(
@@ -1813,6 +1796,23 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
         ),
       ],
     );
+  }
+
+  String recurringItemDetails(Json item) {
+    final type = typeLabels[item['type']];
+    final scheduled = item['scheduled_on'] as String;
+    if (item['actual'] != true) return '$scheduled · 예상 · $type';
+    final actual = item['date'] as String;
+    final expected = item['expected_amount'] as int?;
+    final amount = item['amount'] as int;
+    return [
+      '예정 $scheduled',
+      '실제 $actual',
+      if (expected != null) '예상 ${money(expected)}',
+      if (expected != null && expected != amount)
+        '차이 ${amount > expected ? '+' : '−'}${money((amount - expected).abs())}',
+      type,
+    ].join(' · ');
   }
 
   Widget annualRecurringCard(String ruleId, List<Json> items) {
@@ -1858,7 +1858,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
               )
             else ...[
               Text(
-                '${typeLabels[latest['type']]} · ${items.first['date']} ~ ${latest['date']} · ${items.length}회',
+                '${typeLabels[latest['type']]} · ${items.first['scheduled_on']} ~ ${latest['scheduled_on']} · ${items.length}회',
               ),
               Text(
                 '실제 $actualCount회 ${money(actual)} + 예상 ${items.length - actualCount}회 ${money(expected)}',
@@ -1878,6 +1878,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
             final r = rows(rule['revisions']).last;
             final next = app.service.nextOccurrence(rule);
             final memo = (r['memo'] as String? ?? '').trim();
+            final ended = rule['ended_on'] != null;
             return panel(
               memo.isNotEmpty ? memo : '${r['category_name'] ?? '정기 이동'}',
               spaced([
@@ -1888,7 +1889,9 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
                     Chip(label: Text('정기 ${typeLabels[r['type']]}')),
                     Chip(
                       label: Text(
-                        rule['paused'] == true
+                        ended
+                            ? '종료'
+                            : rule['paused'] == true
                             ? '일시 정지'
                             : next != null
                             ? '진행 중'
@@ -1898,9 +1901,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
                   ],
                 ),
                 amountHighlight(
-                  r['cycle'] == 'monthly'
-                      ? '매월 ${r['anchor_day']}일'
-                      : '매년 ${r['anchor_month']}월 ${r['anchor_day']}일',
+                  recurrenceLabel(r),
                   r['amount'] as int,
                   incoming: r['type'] == 'income',
                 ),
@@ -1921,65 +1922,69 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
                     r['subcategory_name'],
                   ].whereType<String>().where((s) => s.isNotEmpty).join(' › '),
                 ),
-                ExpansionTile(
-                  tilePadding: EdgeInsets.zero,
-                  title: const Text('일정 관리'),
-                  subtitle: Text('적용 ${r['effective']}부터'),
-                  children: [
-                    Wrap(
-                      spacing: 8,
-                      children: [
-                        if (next != null)
+                if (!ended)
+                  ExpansionTile(
+                    tilePadding: EdgeInsets.zero,
+                    title: const Text('일정 관리'),
+                    subtitle: Text('적용 ${r['effective']}부터'),
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          if (next != null)
+                            TextButton(
+                              onPressed: () async {
+                                if (await confirm(
+                                  context,
+                                  '회차 건너뛰기',
+                                  '${next.$2} 회차를 예상 금액에서 제외합니다.',
+                                )) {
+                                  act(
+                                    () => app.service.skipOccurrence(
+                                      rule,
+                                      next.$2,
+                                    ),
+                                  );
+                                }
+                              },
+                              child: const Text('다음 회차 건너뛰기'),
+                            ),
+                          OutlinedButton(
+                            onPressed: () => act(
+                              () =>
+                                  app.service.toggleRule(rule['id'] as String),
+                            ),
+                            child: Text(
+                              rule['paused'] == true ? '재개' : '일시 정지',
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () => add(
+                              recurring: true,
+                              existing: r,
+                              ruleId: rule['id'] as String,
+                            ),
+                            child: const Text('금액·일정 변경'),
+                          ),
                           TextButton(
                             onPressed: () async {
                               if (await confirm(
                                 context,
-                                '회차 건너뛰기',
-                                '${next.$2}의 자동 기록을 건너뜁니다.',
+                                '정기 내역 종료',
+                                '오늘부터 이후 회차를 예상 금액에서 제외합니다.',
                               )) {
                                 act(
                                   () =>
-                                      app.service.skipOccurrence(rule, next.$2),
+                                      app.service.endRule(rule['id'] as String),
                                 );
                               }
                             },
-                            child: const Text('다음 회차 건너뛰기'),
+                            child: const Text('종료'),
                           ),
-                        OutlinedButton(
-                          onPressed: () => act(
-                            () => app.service.toggleRule(rule['id'] as String),
-                          ),
-                          child: Text(rule['paused'] == true ? '재개' : '일시 정지'),
-                        ),
-                        TextButton(
-                          onPressed: () => add(
-                            recurring: true,
-                            existing: r,
-                            ruleId: rule['id'] as String,
-                          ),
-                          child: const Text('다음 적용일로 변경'),
-                        ),
-                        TextButton(
-                          onPressed: () async {
-                            if (await confirm(
-                              context,
-                              '정기 내역 종료',
-                              '이미 생성된 거래는 유지하고 앞으로의 자동 기록을 중단합니다.',
-                            )) {
-                              act(
-                                () => app.store.save('rule', {
-                                  ...rule,
-                                  'deleted': true,
-                                }),
-                              );
-                            }
-                          },
-                          child: const Text('종료'),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+                        ],
+                      ),
+                    ],
+                  ),
               ]),
             );
           },

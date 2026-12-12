@@ -1,4 +1,5 @@
 import '../data/ledger_store.dart';
+import 'recurrence.dart';
 import 'value.dart';
 
 class LedgerService {
@@ -346,9 +347,9 @@ class LedgerService {
       revisions.isEmpty ||
           (revision['effective'] as String).compareTo(
                 revisions.last['effective'] as String,
-              ) >
+              ) >=
               0,
-      '새 규칙은 이전 적용일보다 뒤에서 시작해야 해요.',
+      '변경 적용일은 이전 적용일과 같거나 뒤여야 해요.',
     );
     rule['revisions'] = [...revisions, revision];
     store.save('rule', rule);
@@ -357,13 +358,13 @@ class LedgerService {
 
   void toggleRule(String id) {
     final r = store.get('rule', id)!;
+    if (r['ended_on'] != null) return;
     if (r['paused'] == true) {
+      final until = day(date(today()).subtract(const Duration(days: 1)));
       r['pauses'] = [
         ...rows(r['pauses']),
-        {
-          'from': r['paused_from'],
-          'until': day(date(today()).subtract(const Duration(days: 1))),
-        },
+        if ((r['paused_from'] as String).compareTo(until) <= 0)
+          {'from': r['paused_from'], 'until': until},
       ];
       r['paused'] = false;
     } else {
@@ -373,27 +374,29 @@ class LedgerService {
     store.save('rule', r);
   }
 
-  List<(Json, String)> dueDates(Json rule, String until) {
-    final revisions = rows(rule['revisions'])
-      ..sort(
-        (a, b) =>
-            (a['effective'] as String).compareTo(b['effective'] as String),
-      );
+  void endRule(String id) {
+    final rule = store.get('rule', id)!;
+    if (rule['ended_on'] == null) {
+      store.save('rule', {...rule, 'ended_on': today()});
+    }
+  }
+
+  List<(Json, String)> dueDates(Json rule, String until, {String? from}) {
+    final revisions = rows(rule['revisions']);
     final result = <(Json, String)>[];
     if (rule['deleted'] == true) return result;
     for (var i = 0; i < revisions.length; i++) {
-      final r = revisions[i], start = date(r['start'] as String);
-      var y = start.year, m = start.month;
-      while (day(DateTime.utc(y, m, 1)).compareTo(until) <= 0) {
-        final on = occurrenceDate(y, m, r['anchor_day'] as int);
-        final effective = r['effective'] as String;
-        final inRange =
-            on.compareTo(r['start'] as String) >= 0 &&
-            on.compareTo(effective) >= 0 &&
-            on.compareTo(until) <= 0 &&
-            (r['end'] == null || on.compareTo(r['end'] as String) <= 0) &&
-            (i + 1 == revisions.length ||
-                on.compareTo(revisions[i + 1]['effective'] as String) < 0);
+      final r = revisions[i];
+      final first = [r['start'] as String, r['effective'] as String, ?from]
+        ..sort();
+      final end = [until, ?r['end'] as String?]..sort();
+      for (final on in recurrenceDates(r, first.last, end.first)) {
+        if ((i + 1 < revisions.length &&
+                on.compareTo(revisions[i + 1]['effective'] as String) >= 0) ||
+            (rule['ended_on'] != null &&
+                on.compareTo(rule['ended_on'] as String) >= 0)) {
+          break;
+        }
         final paused =
             rule['paused'] == true &&
                 on.compareTo(rule['paused_from'] as String) >= 0 ||
@@ -402,36 +405,146 @@ class LedgerService {
                   on.compareTo(p['from'] as String) >= 0 &&
                   on.compareTo(p['until'] as String) <= 0,
             );
-        if (inRange &&
-            !paused &&
-            (r['cycle'] == 'monthly' || m == r['anchor_month'])) {
-          result.add((r, on));
-        }
-        m++;
-        if (m > 12) {
-          m = 1;
-          y++;
-        }
-        require(y - start.year <= 150, '정기 내역 시작 연도를 확인해 주세요.');
+        if (!paused) result.add((r, on));
       }
     }
     return result;
   }
 
+  Map<String, Json> _recordedOccurrences(String from, String until) => {
+    for (final row in store.query(
+      'SELECT rule_id, scheduled_on, transaction_id, status FROM recurring_occurrences WHERE scheduled_on BETWEEN ? AND ?',
+      [from, until],
+    ))
+      occurrenceKey(row['rule_id'] as String, row['scheduled_on'] as String):
+          row,
+  };
+
+  List<RecurringOccurrence> availableOccurrences({
+    required String type,
+    required String account,
+    required String on,
+    String? destination,
+    String? entryId,
+  }) {
+    final center = date(on);
+    final from = day(center.subtract(const Duration(days: 45)));
+    final until = day(center.add(const Duration(days: 45)));
+    final recorded = _recordedOccurrences(from, until);
+    final result = <RecurringOccurrence>[];
+    for (final rule in store.all('rule')) {
+      final ruleId = rule['id'] as String;
+      if (store.conflicts.containsKey('rule/$ruleId')) continue;
+      for (final (revision, scheduled) in dueDates(rule, until, from: from)) {
+        final row = recorded[occurrenceKey(ruleId, scheduled)];
+        if (revision['type'] == type &&
+            revision['account'] == account &&
+            (type != 'transfer' || revision['destination'] == destination) &&
+            (row == null ||
+                row['transaction_id'] != null &&
+                    row['transaction_id'] == entryId)) {
+          result.add((ruleId: ruleId, revision: revision, on: scheduled));
+        }
+      }
+    }
+    result.sort((a, b) {
+      final distance = date(a.on)
+          .difference(center)
+          .inDays
+          .abs()
+          .compareTo(date(b.on).difference(center).inDays.abs());
+      if (distance != 0) return distance;
+      final byDate = a.on.compareTo(b.on);
+      return byDate == 0 ? a.ruleId.compareTo(b.ruleId) : byDate;
+    });
+    return result;
+  }
+
+  void linkOccurrence(Json entry, String ruleId, String on) {
+    final existing = store.get('entry', entry['id'] as String);
+    if (existing?['rule'] == ruleId &&
+        (existing?['scheduled_on'] ?? existing?['date']) == on) {
+      for (final key in [
+        'rule',
+        'rule_revision',
+        'scheduled_on',
+        'occurrence_linked',
+      ]) {
+        if (existing!.containsKey(key)) entry[key] = existing[key];
+      }
+      return;
+    }
+    final rule = store.get('rule', ruleId);
+    require(
+      rule != null && !store.conflicts.containsKey('rule/$ruleId'),
+      '정기 일정을 다시 선택해 주세요.',
+    );
+    final revision = dueDates(rule!, on, from: on).firstOrNull?.$1;
+    require(revision != null, '예정된 회차를 다시 선택해 주세요.');
+    final posts = rows(entry['postings']);
+    require(
+      revision!['type'] == entry['type'] &&
+          revision['account'] == posts.first['account'] &&
+          (entry['type'] != 'transfer' ||
+              revision['destination'] == posts.last['account']),
+      '거래 유형과 계좌가 같은 정기 회차를 선택해 주세요.',
+    );
+    final recorded = _recordedOccurrences(on, on)[occurrenceKey(ruleId, on)];
+    require(recorded == null, '이미 처리된 정기 회차입니다. 다른 회차를 선택해 주세요.');
+    entry.addAll({
+      'rule': ruleId,
+      'rule_revision': revision['id'],
+      'scheduled_on': on,
+      'occurrence_linked': true,
+    });
+  }
+
+  List<Json> recurringItems(String period, {String? asOf}) {
+    final from = periodStart(period);
+    final until = periodEnd(period);
+    final forecastFrom = periodStart(monthOf(asOf ?? today()));
+    final recorded = _recordedOccurrences(from, until);
+    final items = <Json>[];
+    for (final row in recorded.values) {
+      final id = row['transaction_id'] as String?;
+      final entry = id == null ? null : store.get('entry', id);
+      if (entry == null) continue;
+      final rule = store.get('rule', row['rule_id'] as String);
+      final revision = rows(
+        rule?['revisions'],
+      ).where((r) => r['id'] == entry['rule_revision']).firstOrNull;
+      items.add({
+        ...entry,
+        'scheduled_on': row['scheduled_on'],
+        'expected_amount': revision?['amount'],
+        'actual': true,
+      });
+    }
+    final first = from.compareTo(forecastFrom) < 0 ? forecastFrom : from;
+    for (final rule in store.all('rule')) {
+      final id = rule['id'] as String;
+      if (store.conflicts.containsKey('rule/$id')) continue;
+      for (final (revision, on) in dueDates(rule, until, from: first)) {
+        if (recorded.containsKey(occurrenceKey(id, on))) continue;
+        items.add({
+          ...revision,
+          'rule': id,
+          'date': on,
+          'scheduled_on': on,
+          'actual': false,
+        });
+      }
+    }
+    return items;
+  }
+
   /// Calendar-period totals, without counting generated or skipped occurrences twice.
   Map<String, int> plannedFlow(String period, {String? asOf}) {
     final cutoff = asOf ?? today();
-    final year = int.parse(period.substring(0, 4));
-    final end = period.length == 4
-        ? '$period-12-31'
-        : day(DateTime.utc(year, int.parse(period.substring(5)) + 1, 0));
-    final known = store.events
-        .where((e) => e['kind'] == 'entry' && e['data']['rule'] != null)
-        .map(
-          (e) =>
-              '${e['data']['rule']}/${e['data']['scheduled_on'] ?? e['data']['date']}',
-        )
-        .toSet();
+    final from = periodStart(period);
+    final end = periodEnd(period);
+    final forecastFrom = periodStart(monthOf(cutoff));
+    final known = _recordedOccurrences(from, end);
     final totals = <String, int>{
       for (final type in ['income', 'expense', 'transfer'])
         'scheduled_$type': 0,
@@ -440,123 +553,91 @@ class LedgerService {
     };
     for (final rule in store.all('rule')) {
       if (store.conflicts.containsKey('rule/${rule['id']}')) continue;
-      for (final (revision, on) in dueDates(rule, end)) {
-        if (!on.startsWith(period)) continue;
+      for (final (revision, on) in dueDates(rule, end, from: from)) {
         final type = revision['type'] as String;
         final amount = revision['amount'] as int;
         totals['scheduled_$type'] = totals['scheduled_$type']! + amount;
         if (type != 'transfer' &&
-            on.compareTo(cutoff) > 0 &&
-            !known.contains('${rule['id']}/$on')) {
+            on.compareTo(forecastFrom) >= 0 &&
+            !known.containsKey(occurrenceKey(rule['id'] as String, on))) {
           totals['future_$type'] = totals['future_$type']! + amount;
         }
       }
     }
     for (final type in ['income', 'expense']) {
-      totals['actual_$type'] = store.flow(period, type);
-      totals['actual_regular_$type'] =
-          store
-                  .query(
-                    '''
-        SELECT COALESCE(SUM(a.amount),0) n
-        FROM transaction_allocations a JOIN transactions t ON t.id=a.transaction_id
-        WHERE t.id NOT IN (SELECT transaction_id FROM settlement_members)
-          AND t.date LIKE ?
-          AND (t.id IN (SELECT transaction_id FROM recurring_occurrences)
-            OR t.owner_id IN (SELECT transaction_id FROM recurring_occurrences))
-          AND ${type == 'income' ? "t.type='income'" : "t.type IN ('expense','refund')"}
-        ''',
-                    ['$period%'],
-                  )
-                  .first['n']
-              as int;
-      totals['expected_regular_$type'] =
-          totals['actual_regular_$type']! + totals['future_$type']!;
+      final actual = store.flow(period, type);
+      final regular = store.query('''
+        WITH linked_amounts AS (
+          SELECT a.amount, t.date posted_on,
+            CASE WHEN t.type='refund' THEN t.date ELSE o.scheduled_on END assigned_on
+          FROM transaction_allocations a
+          JOIN transactions t ON t.id=a.transaction_id
+          JOIN recurring_occurrences o
+            ON o.transaction_id=CASE WHEN t.type='refund' THEN t.owner_id ELSE t.id END
+          WHERE t.id NOT IN (SELECT transaction_id FROM settlement_members)
+            AND ${type == 'income' ? "t.type='income'" : "t.type IN ('expense','refund')"}
+            AND (t.date LIKE ? OR o.scheduled_on LIKE ?)
+        )
+        SELECT
+          COALESCE(SUM(CASE WHEN posted_on LIKE ? THEN amount END),0) posted,
+          COALESCE(SUM(CASE WHEN assigned_on LIKE ? THEN amount END),0) assigned
+        FROM linked_amounts
+        ''', List.filled(4, '$period%')).single;
+      final assigned = regular['assigned'] as int;
+      totals['actual_$type'] = actual;
+      totals['actual_regular_$type'] = assigned;
+      totals['expected_regular_$type'] = assigned + totals['future_$type']!;
       totals['expected_$type'] =
-          totals['actual_$type']! + totals['future_$type']!;
+          actual -
+          (regular['posted'] as int) +
+          assigned +
+          totals['future_$type']!;
     }
     totals['available'] =
         totals['expected_income']! - totals['expected_regular_expense']!;
     return totals;
   }
 
-  int generateDue({String? until}) {
-    final cutoff = until ?? today();
-    checkDate(cutoff);
-    final batch = <(String, Json)>[];
-    final knownEntries = store.events
-        .where((e) => e['kind'] == 'entry')
-        .toList();
-    final ids = knownEntries.map((e) => e['entity']).toSet();
-    // Restoring into a new ledger preserves existing occurrence identities.
-    final occurrences = knownEntries
-        .where((e) => e['data']['rule'] != null)
-        .map(
-          (e) =>
-              '${e['data']['rule']}/${e['data']['scheduled_on'] ?? e['data']['date']}',
-        )
-        .toSet();
-    for (final rule in store.all('rule')) {
-      if (store.conflicts.containsKey('rule/${rule['id']}')) continue;
-      for (final (r, on) in dueDates(rule, cutoff)) {
-        if (store.get('account', r['account'] as String) == null ||
-            r['type'] == 'transfer' &&
-                store.get('account', r['destination'] as String) == null) {
-          continue;
-        }
-        final id = stableId('${store.ledgerId}/occurrence/${rule['id']}/$on');
-        if (ids.contains(id) || occurrences.contains('${rule['id']}/$on')) {
-          continue;
-        }
-        final e = makeEntry(
-          id: id,
-          type: r['type'] as String,
-          amount: r['amount'] as int,
-          account: r['account'] as String,
-          destination: r['destination'] as String?,
-          on: on,
-          memo: r['memo'] as String? ?? '',
-          allocations:
-              r['type'] == 'transfer' &&
-                  (r['category_name'] as String? ?? '').trim().isEmpty
-              ? []
-              : [
-                  allocation(
-                    r['amount'] as int,
-                    r['category_name'] as String,
-                    subcategory: r['subcategory_name'] as String?,
-                    categoryId: r['category_id'] as String?,
-                    subcategoryId: r['subcategory_id'] as String?,
-                  ),
-                ],
-        );
-        e['rule'] = rule['id'];
-        e['rule_revision'] = r['id'];
-        e['scheduled_on'] = on;
-        batch.add(('entry', e));
-      }
-    }
-    if (batch.isNotEmpty) store.saveBatch(batch);
-    return batch.length;
-  }
-
   (Json, String)? nextOccurrence(Json rule) {
-    final known = store.events
-        .where((e) => e['kind'] == 'entry' && e['data']['rule'] == rule['id'])
-        .map((e) => e['data']['scheduled_on'] ?? e['data']['date'])
-        .toSet();
+    if (rule['paused'] == true || rule['ended_on'] != null) return null;
+    final from = periodStart(monthOf(today()));
     final now = date(today());
-    return dueDates(rule, day(DateTime.utc(now.year + 2, now.month, now.day)))
-        .where((e) => e.$2.compareTo(today()) >= 0 && !known.contains(e.$2))
-        .firstOrNull;
+    final last = rows(rule['revisions']).last;
+    final mostRecentStart = date(last['start'] as String);
+    final reference = mostRecentStart.isAfter(now) ? mostRecentStart : now;
+    final interval = last['cycle'] == 'custom' ? last['interval'] as int : 1;
+    final months = last['interval_unit'] == 'month' ? interval : 0;
+    final days = last['interval_unit'] == 'week' ? 7 * interval : interval;
+    final limit = DateTime.utc(
+      reference.year + 2,
+      reference.month + months,
+      reference.day,
+    ).add(Duration(days: months == 0 ? days : 0));
+    final until = limit.year > 9999 ? '9999-12-31' : day(limit);
+    final known = _recordedOccurrences(from, until);
+    final ruleId = rule['id'] as String;
+    return dueDates(
+      rule,
+      until,
+      from: from,
+    ).where((e) => !known.containsKey(occurrenceKey(ruleId, e.$2))).firstOrNull;
   }
 
   void skipOccurrence(Json rule, String on) {
-    final matches = dueDates(rule, on).where((e) => e.$2 == on);
+    final ruleId = rule['id'] as String;
+    final current = store.get('rule', ruleId);
+    require(
+      current != null && !store.conflicts.containsKey('rule/$ruleId'),
+      '정기 일정을 다시 선택해 주세요.',
+    );
+    final matches = dueDates(current!, on, from: on);
     require(matches.isNotEmpty, '예정된 회차를 찾을 수 없어요.');
     final r = matches.single.$1;
-    final id = stableId('${store.ledgerId}/occurrence/${rule['id']}/$on');
-    require(store.get('entry', id) == null, '이미 기록된 회차는 내역에서 삭제해 주세요.');
+    final id = stableId('${store.ledgerId}/occurrence/$ruleId/$on');
+    require(
+      _recordedOccurrences(on, on)[occurrenceKey(ruleId, on)] == null,
+      '이미 처리된 정기 회차입니다.',
+    );
     store.save('entry', {
       'id': id,
       'date': on,
@@ -564,7 +645,7 @@ class LedgerService {
       'amount': r['amount'],
       'memo': r['memo'] ?? '',
       'deleted': true,
-      'rule': rule['id'],
+      'rule': ruleId,
       'rule_revision': r['id'],
       'scheduled_on': on,
       'postings': [

@@ -115,7 +115,20 @@ void validateDocument(String kind, Json d) {
           ['income', 'expense', 'transfer'].contains(r['type']),
           '정기 거래 유형을 확인해 주세요.',
         );
-        require(['monthly', 'yearly'].contains(r['cycle']), '반복 주기를 확인해 주세요.');
+        require(
+          ['monthly', 'yearly', 'custom'].contains(r['cycle']),
+          '반복 주기를 확인해 주세요.',
+        );
+        if (r['cycle'] == 'custom') {
+          final interval = r['interval'];
+          require(
+            interval is int &&
+                interval >= 1 &&
+                interval <= 9999 &&
+                ['month', 'week', 'day'].contains(r['interval_unit']),
+            '반복 간격은 1~9999 사이의 개월·주·일로 입력해 주세요.',
+          );
+        }
         positiveMoney(r['amount']);
         date(r['start'] as String);
         date(r['effective'] as String);
@@ -150,6 +163,7 @@ void validateDocument(String kind, Json d) {
           _allocation(r);
         }
       }
+      if (d['ended_on'] != null) date(d['ended_on'] as String);
     case 'budget':
       require(
         RegExp(r'^\d{4}-\d{2}$').hasMatch(d['month'] as String),

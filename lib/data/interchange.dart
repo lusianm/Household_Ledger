@@ -402,6 +402,7 @@ class Interchange {
             'rule',
             'rule_revision',
             'scheduled_on',
+            'occurrence_linked',
             'import_key',
           ]) {
             if (existing.containsKey(key)) entry[key] = existing[key];

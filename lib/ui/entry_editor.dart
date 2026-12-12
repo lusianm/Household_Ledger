@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../app_controller.dart';
+import '../domain/recurrence.dart';
 import '../domain/value.dart';
 import 'common.dart';
 import 'money_input.dart';
@@ -19,6 +20,7 @@ class EntryEditor extends StatefulWidget {
   final bool recurring;
   final bool copy;
   final String? ruleId;
+  final RecurringOccurrence? occurrence;
   const EntryEditor({
     super.key,
     required this.app,
@@ -29,6 +31,7 @@ class EntryEditor extends StatefulWidget {
     this.recurring = false,
     this.copy = false,
     this.ruleId,
+    this.occurrence,
   });
   @override
   State<EntryEditor> createState() => _EntryEditorState();
@@ -39,7 +42,11 @@ class _EntryEditorState extends State<EntryEditor> {
   late final TextEditingController amount, memo, person, shareAmount;
   String? error;
   bool saving = false;
-  bool get persistent => widget.existing == null && widget.ruleId == null;
+  bool get persistent =>
+      widget.existing == null &&
+      widget.ruleId == null &&
+      !widget.recurring &&
+      widget.occurrence == null;
   String get type => draft['type'] as String;
   bool get recurring => draft['recurring'] == true;
   String? get transactionTime => draft['time'] as String?;
@@ -67,6 +74,8 @@ class _EntryEditorState extends State<EntryEditor> {
           ? widget.initialAccount
           : accounts.firstOrNull?['id'],
       'cycle': 'monthly',
+      'interval': '1',
+      'interval_unit': 'month',
       'direction': 'lent',
       'shares': <Json>[],
       'cash': false,
@@ -92,12 +101,38 @@ class _EntryEditorState extends State<EntryEditor> {
             allocation?['subcategory_name'] ?? e['subcategory_name'],
         'shares': rows(e['shares']),
         'cycle': e['cycle'] ?? 'monthly',
+        'interval': '${e['interval'] ?? 1}',
+        'interval_unit': e['interval_unit'] ?? 'month',
         'end': e['end'],
+        if (!widget.copy && e['rule'] != null)
+          'occurrence': occurrenceKey(
+            e['rule'] as String,
+            (e['scheduled_on'] ?? e['date']) as String,
+          ),
       });
+      if (widget.ruleId != null) {
+        final effective = e['effective'] as String;
+        draft['date'] = effective.compareTo(now) > 0 ? effective : now;
+      }
       if (widget.copy) {
         draft['date'] = initialDate;
         draft['shares'] = <Json>[];
       }
+    }
+    final occurrence = widget.occurrence;
+    if (occurrence != null) {
+      final r = occurrence.revision;
+      draft.addAll({
+        'occurrence': occurrenceKey(occurrence.ruleId, occurrence.on),
+        'type': r['type'],
+        'account': r['account'],
+        'destination': r['destination'],
+        'category': r['category_id'],
+        'subcategory': r['subcategory_id'],
+        'category_name': r['category_name'],
+        'subcategory_name': r['subcategory_name'],
+        'memo': r['memo'],
+      });
     }
     if (persistent) {
       final saved = widget.app.store.local('entry_draft');
@@ -127,6 +162,10 @@ class _EntryEditorState extends State<EntryEditor> {
   }
 
   void update(String key, dynamic value, {bool rebuild = true}) {
+    if (['type', 'account', 'destination', 'receipt'].contains(key) &&
+        draft[key] != value) {
+      draft.remove('occurrence');
+    }
     draft[key] = value;
     persist();
     if (rebuild) setState(() {});
@@ -142,6 +181,15 @@ class _EntryEditorState extends State<EntryEditor> {
 
   List<(String, String)> accountOptions() =>
       accounts.map((a) => (a['id'] as String, a['name'] as String)).toList();
+
+  String occurrenceOption(RecurringOccurrence occurrence) {
+    final revision = occurrence.revision;
+    final memo = (revision['memo'] as String? ?? '').trim();
+    final label = memo.isNotEmpty
+        ? memo
+        : revision['category_name'] as String? ?? '정기 내역';
+    return '${occurrence.on} · $label · ${money(revision['amount'] as int)} 예상';
+  }
 
   Future<void> pickTime() async {
     final saved = transactionTime?.split(':');
@@ -237,39 +285,45 @@ class _EntryEditorState extends State<EntryEditor> {
                   : null),
         );
         if (recurring) {
+          final previous = widget.ruleId == null ? null : widget.existing;
+          if (previous != null) {
+            final rule = widget.app.store.get('rule', widget.ruleId!);
+            require(
+              rule != null &&
+                  rule['ended_on'] == null &&
+                  digest(rows(rule['revisions']).last) == digest(previous),
+              '편집 중 정기 일정이 변경됐어요. 닫았다가 다시 열어 주세요.',
+            );
+          }
+          final cycle = draft['cycle'] as String;
+          final unit = draft['interval_unit'] as String? ?? 'month';
+          final interval = int.tryParse(draft['interval'] as String? ?? '');
+          final sameCadence =
+              previous != null &&
+              previous['cycle'] == cycle &&
+              (cycle != 'custom' ||
+                  previous['interval'] == interval &&
+                      previous['interval_unit'] == unit);
           final start = date(on);
-          final ruleId = service.saveRule({
+          service.saveRule({
             ...alloc,
             'type': type,
             'account': account,
             'destination': draft['destination'],
             'memo': memo.text,
-            'cycle': draft['cycle'],
-            'start': on,
+            'cycle': cycle,
+            if (cycle == 'custom') ...{
+              'interval': interval,
+              'interval_unit': unit,
+            },
+            'start': sameCadence ? previous['start'] : on,
             'effective': on,
-            'anchor_day': start.day,
-            'anchor_month': start.month,
+            'anchor_day': sameCadence ? previous['anchor_day'] : start.day,
+            'anchor_month': sameCadence
+                ? previous['anchor_month']
+                : start.month,
             'end': draft['end'],
           }, ruleId: widget.ruleId);
-          final previousIds = widget.app.store
-              .all('entry')
-              .map((e) => e['id'])
-              .toSet();
-          service.generateDue();
-          savedId =
-              widget.app.store
-                      .entries()
-                      .where(
-                        (e) =>
-                            !previousIds.contains(e['id']) &&
-                            widget.app.store.get(
-                                  'entry',
-                                  e['id'] as String,
-                                )?['rule'] ==
-                                ruleId,
-                      )
-                      .firstOrNull?['id']
-                  as String?;
         } else {
           final shares = type == 'expense' ? rows(draft['shares']) : <Json>[];
           alloc['amount'] =
@@ -288,18 +342,16 @@ class _EntryEditorState extends State<EntryEditor> {
             shares: shares,
           );
           if (widget.existing != null && !widget.copy) {
-            for (final key in [
-              'receipts',
-              'refunds',
-              'rule',
-              'rule_revision',
-              'scheduled_on',
-              'import_key',
-            ]) {
+            for (final key in ['receipts', 'refunds', 'import_key']) {
               if (widget.existing!.containsKey(key)) {
                 e[key] = widget.existing![key];
               }
             }
+          }
+          final selected = draft['occurrence'] as String?;
+          if (selected != null && selected.isNotEmpty) {
+            final [ruleId, scheduled] = selected.split('/');
+            service.linkOccurrence(e, ruleId, scheduled);
           }
           service.saveEntry(e);
           savedId = e['id'] as String;
@@ -330,6 +382,35 @@ class _EntryEditorState extends State<EntryEditor> {
         .map((c) => (c['id'] as String, c['name'] as String))
         .toList();
     final claims = <(String, String)>[];
+    final account = draft['account'] as String?;
+    final activeOccurrence = draft['occurrence'] as String?;
+    final occurrences =
+        recurring ||
+            type == 'debt' ||
+            draft['receipt'] == true ||
+            account == null
+        ? <RecurringOccurrence>[]
+        : widget.app.service.availableOccurrences(
+            type: type,
+            account: account,
+            on: draft['date'] as String,
+            destination: draft['destination'] as String?,
+            entryId: widget.copy ? null : widget.existing?['id'] as String?,
+          );
+    final occurrenceOptions = [
+      ('', '연결 안 함'),
+      for (final occurrence in occurrences)
+        (
+          occurrenceKey(occurrence.ruleId, occurrence.on),
+          occurrenceOption(occurrence),
+        ),
+      if (activeOccurrence != null &&
+          activeOccurrence.isNotEmpty &&
+          !occurrences.any(
+            (e) => occurrenceKey(e.ruleId, e.on) == activeOccurrence,
+          ))
+        (activeOccurrence, '${activeOccurrence.split('/').last} · 선택한 회차'),
+    ];
     for (final e in widget.app.store.all('entry')) {
       for (final s in rows(e['shares'])) {
         final left = widget.app.service.remainingShare(e, s);
@@ -398,7 +479,7 @@ class _EntryEditorState extends State<EntryEditor> {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('정기 내역으로 등록'),
-                subtitle: const Text('수입·지출·이동을 매월 또는 매년 반복'),
+                subtitle: const Text('예상 금액을 반복 일정에 표시하고 실제 내역을 연결'),
                 value: recurring,
                 onChanged: widget.existing != null
                     ? null
@@ -409,8 +490,8 @@ class _EntryEditorState extends State<EntryEditor> {
               autofocus: true,
               keyboardType: TextInputType.number,
               inputFormatters: const [MoneyInputFormatter()],
-              decoration: const InputDecoration(
-                labelText: '금액',
+              decoration: InputDecoration(
+                labelText: recurring ? '예상 금액' : '금액',
                 suffixText: '원',
               ),
             ),
@@ -424,7 +505,13 @@ class _EntryEditorState extends State<EntryEditor> {
                 if (on != null) update('date', on);
               },
               icon: const Icon(Icons.calendar_today_outlined),
-              label: Text('${recurring ? '첫 적용일' : '날짜'}  ${draft['date']}'),
+              label: Text(
+                '${widget.ruleId != null
+                    ? '변경 적용일'
+                    : recurring
+                    ? '첫 예정일'
+                    : '날짜'}  ${draft['date']}',
+              ),
             ),
             if (!recurring &&
                 type != 'debt' &&
@@ -497,6 +584,15 @@ class _EntryEditorState extends State<EntryEditor> {
                   draft['destination'] as String?,
                   accountOptions(),
                   (v) => update('destination', v),
+                ),
+              if (!recurring &&
+                  draft['receipt'] != true &&
+                  occurrenceOptions.length > 1)
+                selectField(
+                  '정기 회차 연결',
+                  activeOccurrence ?? '',
+                  occurrenceOptions,
+                  (v) => update('occurrence', v),
                 ),
               if (type == 'income' &&
                   !recurring &&
@@ -596,9 +692,24 @@ class _EntryEditorState extends State<EntryEditor> {
               selectField('반복 주기', draft['cycle'] as String, [
                 ('monthly', '매월'),
                 ('yearly', '매년'),
+                ('custom', '직접 설정'),
               ], (v) => update('cycle', v)),
+              if (draft['cycle'] == 'custom') ...[
+                TextFormField(
+                  initialValue: draft['interval'] as String? ?? '1',
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: '반복 간격'),
+                  onChanged: (v) => update('interval', v, rebuild: false),
+                ),
+                selectField(
+                  '간격 단위',
+                  draft['interval_unit'] as String? ?? 'month',
+                  [('month', '개월마다'), ('week', '주마다'), ('day', '일마다')],
+                  (v) => update('interval_unit', v),
+                ),
+              ],
               const Text(
-                '적금은 입출금 계좌 → 적금 계좌의 정기 이동으로 등록하세요. 해당 일이 없는 달에는 말일에 반영합니다.',
+                '월 단위 반복에서 해당 날짜가 없는 달은 말일에 예정을 표시합니다.',
                 style: TextStyle(fontSize: 12),
               ),
               OutlinedButton(

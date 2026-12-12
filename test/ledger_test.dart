@@ -474,6 +474,35 @@ void main() {
     'anchor_month': month,
     'memo': '자동',
   };
+  Json recordOccurrence(
+    String ruleId,
+    String scheduled, {
+    String? on,
+    int amount = 50000,
+  }) {
+    final r = rows(store.get('rule', ruleId)!['revisions']).last;
+    final kind = r['type'] as String;
+    final entry = service.makeEntry(
+      type: kind,
+      amount: amount,
+      account: r['account'] as String,
+      destination: r['destination'] as String?,
+      on: on ?? scheduled,
+      allocations: (r['category_name'] as String).isEmpty
+          ? []
+          : [
+              service.allocation(
+                amount,
+                r['category_name'] as String,
+                subcategory: r['subcategory_name'] as String?,
+              ),
+            ],
+    );
+    service.linkOccurrence(entry, ruleId, scheduled);
+    service.saveEntry(entry);
+    return entry;
+  }
+
   test(
     'forecast totals use calendar occurrences and avoid generated or skipped duplicates',
     () {
@@ -486,7 +515,7 @@ void main() {
       );
       service.saveRule(rule(start: '2026-07-31'));
       service.skipOccurrence(store.get('rule', monthly)!, '2026-08-31');
-      service.generateDue(until: '2026-07-31');
+      recordOccurrence(monthly, '2026-07-31');
       final july = service.plannedFlow('2026-07', asOf: '2026-07-31');
       expect(july['actual_expense'], 50000);
       expect(july['future_expense'], 0);
@@ -528,82 +557,177 @@ void main() {
     expect(service.plannedFlow('2026-01')['future_expense'], 0);
   });
 
-  test('monthly recurrence clamps short months and keeps original day', () {
-    service.saveRule(rule());
-    expect(service.generateDue(until: '2026-03-31'), 3);
+  test('monthly and yearly rules preserve short-month anchors', () {
+    final monthly = service.saveRule(rule());
+    final yearly = service.saveRule(
+      rule(start: '2024-02-29', cycle: 'yearly', anchor: 29, month: 2),
+    );
     expect(
-      store
-          .query(
-            'SELECT scheduled_on FROM recurring_occurrences ORDER BY scheduled_on',
-          )
-          .map((r) => r['scheduled_on']),
+      service
+          .dueDates(store.get('rule', monthly)!, '2026-03-31')
+          .map((r) => r.$2),
       ['2026-01-31', '2026-02-28', '2026-03-31'],
     );
-    expect(service.generateDue(until: '2026-03-31'), 0);
-    expect(store.flow('2026', 'expense'), 0);
-    store.remove('entry', store.all('entry').first['id'] as String);
-    expect(service.generateDue(until: '2026-03-31'), 0);
+    expect(
+      service
+          .dueDates(store.get('rule', yearly)!, '2026-03-01')
+          .map((r) => r.$2),
+      ['2024-02-29', '2025-02-28', '2026-02-28'],
+    );
+    expect(store.all('entry'), isEmpty);
+    expect(store.balance(a), 1000000);
   });
-  test(
-    'recurring transfers keep categories and support old uncategorized rules',
-    () {
-      service.saveRule({
-        ...rule(),
-        'category_name': '저축',
-        'subcategory_name': '적금',
+
+  test('custom intervals work across months, weeks and days', () {
+    for (final (unit, start, anchor, end, expected) in [
+      (
+        'month',
+        '2026-08-31',
+        31,
+        '2027-03-31',
+        ['2026-08-31', '2026-10-31', '2026-12-31', '2027-02-28'],
+      ),
+      (
+        'week',
+        '2026-01-29',
+        29,
+        '2026-02-28',
+        ['2026-01-29', '2026-02-12', '2026-02-26'],
+      ),
+      (
+        'day',
+        '2026-02-26',
+        26,
+        '2026-03-05',
+        ['2026-02-26', '2026-02-28', '2026-03-02', '2026-03-04'],
+      ),
+    ]) {
+      final id = service.saveRule({
+        ...rule(start: start, anchor: anchor, cycle: 'custom'),
+        'interval': 2,
+        'interval_unit': unit,
       });
-      service.saveRule({
+      final stored = store.get('rule', id)!;
+      expect(service.dueDates(stored, end).map((r) => r.$2), expected);
+      expect(
+        service.dueDates(stored, end, from: expected[1]).map((r) => r.$2),
+        expected.skip(1),
+      );
+    }
+  });
+
+  test(
+    'actual amounts replace the forecast and the same slot cannot be reused',
+    () {
+      final id = service.saveRule(rule(start: '2026-07-31', type: 'expense'));
+      service.saveRule(rule(start: '2026-07-31', type: 'income'));
+      final before = service.plannedFlow('2026-07', asOf: '2026-07-31');
+      expect(before['available'], 0);
+      expect(before['actual_expense'], 0);
+      expect(before['future_expense'], 50000);
+      final actual = recordOccurrence(
+        id,
+        '2026-07-31',
+        on: '2026-07-29',
+        amount: 62500,
+      );
+      expect(
+        () => recordOccurrence(id, '2026-07-31', amount: 62000),
+        throwsA(isA<LedgerException>()),
+      );
+      final after = service.plannedFlow('2026-07', asOf: '2026-07-31');
+      expect(after['available'], -12500);
+      expect(after['expected_expense'], 62500);
+      expect(after['actual_regular_expense'], 62500);
+      final item = service
+          .recurringItems('2026-07', asOf: '2026-07-31')
+          .singleWhere((e) => e['actual'] == true);
+      expect(item['date'], '2026-07-29');
+      expect(item['scheduled_on'], '2026-07-31');
+      expect(item['expected_amount'], 50000);
+      store.remove('entry', actual['id'] as String);
+      expect(
+        service.plannedFlow('2026-07', asOf: '2026-07-31')['future_expense'],
+        50000,
+      );
+    },
+  );
+
+  test('amount revisions keep the cadence and preserve linked history', () {
+    final id = service.saveRule({
+      ...rule(start: '2026-01-31', cycle: 'custom', type: 'expense'),
+      'interval': 2,
+      'interval_unit': 'month',
+    });
+    recordOccurrence(id, '2026-03-31', on: '2026-03-30', amount: 52000);
+    final original = rows(store.get('rule', id)!['revisions']).last;
+    service.saveRule({
+      ...original,
+      'effective': '2026-04-10',
+      'amount': 64000,
+    }, ruleId: id);
+    final scheduled = service.dueDates(store.get('rule', id)!, '2026-07-31');
+    expect(scheduled.map((e) => (e.$2, e.$1['amount'])), [
+      ('2026-01-31', 50000),
+      ('2026-03-31', 50000),
+      ('2026-05-31', 64000),
+      ('2026-07-31', 64000),
+    ]);
+    final actual = service.recurringItems('2026-03').single;
+    expect(actual['expected_amount'], 50000);
+    expect(actual['amount'], 52000);
+    service.endRule(id);
+    final ended = store.get('rule', id)!;
+    expect(
+      service
+          .dueDates(ended, '2099-12-31')
+          .every((r) => r.$2.compareTo(today()) < 0),
+      isTrue,
+    );
+    expect(service.recurringItems('2026-03').single['id'], actual['id']);
+  });
+
+  test('a payment linked across months counts once in the planned period', () {
+    final id = service.saveRule(rule(start: '2026-07-31', type: 'expense'));
+    recordOccurrence(id, '2026-07-31', on: '2026-08-01', amount: 62000);
+    final july = service.plannedFlow('2026-07', asOf: '2026-07-31');
+    final august = service.plannedFlow('2026-08', asOf: '2026-08-15');
+    expect(july['actual_expense'], 0);
+    expect(july['expected_regular_expense'], 62000);
+    expect(august['actual_expense'], 62000);
+    expect(august['expected_regular_expense'], 50000);
+    expect(august['expected_expense'], 50000);
+  });
+
+  test(
+    'scheduled transfers enter the balance only when a real transfer is linked',
+    () {
+      final id = service.saveRule({
         ...rule(),
         'category_name': '',
         'subcategory_name': null,
       });
-      expect(service.generateDue(until: '2026-02-28'), 4);
-      final entries = store.all('entry');
-      expect(entries.where((e) => rows(e['allocations']).isEmpty).length, 2);
-      for (final entry in entries.where(
-        (e) => rows(e['allocations']).isNotEmpty,
-      )) {
-        expect(rows(entry['allocations']).single['subcategory_name'], '적금');
-      }
+      expect(
+        service.plannedFlow(
+          '2026-01',
+          asOf: '2026-01-12',
+        )['scheduled_transfer'],
+        50000,
+      );
+      expect(store.balance(b), 0);
+      final entry = recordOccurrence(id, '2026-01-31', amount: 60000);
+      expect(rows(entry['allocations']), isEmpty);
+      expect(store.balance(b), 60000);
       expect(store.flow('2026', 'expense'), 0);
-      expect(store.flow('2026', 'income'), 0);
     },
   );
-  test('leap-year recurrence returns to February 29', () {
-    service.saveRule(
-      rule(start: '2024-02-29', cycle: 'yearly', anchor: 29, month: 2),
-    );
-    service.generateDue(until: '2026-03-01');
-    expect(
-      store
-          .query(
-            'SELECT scheduled_on FROM recurring_occurrences ORDER BY scheduled_on',
-          )
-          .map((r) => r['scheduled_on']),
-      ['2024-02-29', '2025-02-28', '2026-02-28'],
-    );
-  });
+
   test('future recurring income is not money already received', () {
     service.saveRule(rule(start: '2099-01-31', type: 'income'));
-    service.generateDue();
     expect(store.balance(a), 1000000);
     expect(store.flow('2099', 'income'), 0);
   });
-  test(
-    'two devices generating same occurrence converge without duplicates',
-    () {
-      service.saveRule(rule());
-      final p = peer();
-      service.generateDue(until: '2026-02-28');
-      LedgerService(p).generateDue(until: '2026-02-28');
-      store.merge(p.events);
-      p.merge(store.events);
-      expect(store.conflicts, isEmpty);
-      expect(store.all('entry').length, 2);
-      expect(p.balance(b), 100000);
-      expect(store.balance(b), 100000);
-    },
-  );
+
   test('concurrent edits retain common base in either delivery order', () {
     final e = expense(amount: 10000);
     service.saveEntry(e);
@@ -713,15 +837,17 @@ void main() {
     expect(store.unsent, 0);
   });
   test('restored ledger does not regenerate old recurring occurrences', () {
-    service.saveRule(rule());
-    service.generateDue(until: '2026-03-31');
-    final edited = store.all('entry').first;
-    edited['date'] = '2026-03-31';
+    final id = service.saveRule(rule());
+    final edited = recordOccurrence(id, '2026-01-31', on: '2026-02-01');
+    edited.remove('occurrence_linked');
     service.saveEntry(edited);
     final target = LedgerStore.memory();
     addTearDown(target.close);
     target.restoreBackup(store.exportBackup());
-    expect(LedgerService(target).generateDue(until: '2026-03-31'), 0);
+    final item = LedgerService(target).recurringItems('2026-01').single;
+    expect(item['date'], '2026-02-01');
+    expect(item['scheduled_on'], '2026-01-31');
+    expect(target.all('entry').length, 1);
     expect(target.balance(a), store.balance(a));
   });
   test('skipping a future occurrence never affects current balances', () {
@@ -732,7 +858,7 @@ void main() {
       store.query('SELECT status FROM recurring_occurrences').single['status'],
       'skipped',
     );
-    expect(service.nextOccurrence(store.get('rule', id)!), isNull);
+    expect(service.nextOccurrence(store.get('rule', id)!)?.$2, '2099-02-28');
   });
   test('missing receipt account defers the whole financial aggregate', () {
     final other = peer();

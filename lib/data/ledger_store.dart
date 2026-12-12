@@ -464,18 +464,37 @@ class LedgerStore {
         });
       }
     }
+    final occurrences = <(String, String), Json>{};
     for (final e in all('entry', deleted: true)) {
-      if (e['rule'] != null) {
-        _put('recurring_occurrences', {
+      final deleted = e['deleted'] == true;
+      final linked = e['occurrence_linked'] == true;
+      if (e['rule'] != null && (!deleted || !linked)) {
+        final slot = (
+          e['rule'] as String,
+          (e['scheduled_on'] ?? e['date']) as String,
+        );
+        final recorded = occurrences[slot];
+        final candidate = {
           'id': e['id'],
-          'rule_id': e['rule'],
-          'scheduled_on': e['scheduled_on'] ?? e['date'],
+          'rule_id': slot.$1,
+          'scheduled_on': slot.$2,
           'rule_revision_id': e['rule_revision'],
-          'transaction_id': e['deleted'] == true ? null : e['id'],
-          'status': e['deleted'] == true ? 'skipped' : 'generated',
-        });
+          'transaction_id': deleted ? null : e['id'],
+          'status': deleted
+              ? 'skipped'
+              : linked
+              ? 'linked'
+              : 'generated',
+        };
+        // Concurrent links retain both bank transactions and use one fixed occurrence.
+        if (recorded == null ||
+            recorded['transaction_id'] == null && !deleted ||
+            (recorded['transaction_id'] == null) == deleted &&
+                (e['id'] as String).compareTo(recorded['id'] as String) < 0) {
+          occurrences[slot] = candidate;
+        }
       }
-      if (e['deleted'] == true) continue;
+      if (deleted) continue;
       if (!rows(
         e['postings'],
       ).every((p) => accountIds.contains(p['account']))) {
@@ -551,6 +570,9 @@ class LedgerStore {
           'owner': e['id'],
         });
       }
+    }
+    for (final occurrence in occurrences.values) {
+      _put('recurring_occurrences', occurrence);
     }
     _projectSettlementGroups();
     for (final d in all('debt')) {
