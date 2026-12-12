@@ -422,21 +422,13 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
           .where((a) => a['kind'] != 'card')
           .map((a) => app.store.balance(a['id'] as String)),
     );
-    final liquid = sumMoney(
-      accounts
-          .where(
-            (a) =>
-                a['liquid'] == true &&
-                a['kind'] != 'card' &&
-                a['kind'] != 'savings',
-          )
-          .map((a) => app.store.balance(a['id'] as String)),
-    );
-    final expense = app.store.flow(month, 'expense'),
-        income = app.store.flow(month, 'income');
+    final monthlyTotals = app.service.plannedFlow(month);
+    final expense = monthlyTotals['actual_expense']!;
+    final income = monthlyTotals['actual_income']!;
+    final available = monthlyTotals['expected_income']! - expense;
     final cards = [
       metric('전체 보유 금액', total, accent: true),
-      metric('사용 가능 금액', liquid),
+      metric('사용 가능 금액', available),
       metric('이번 달 지출', expense),
       metric('이번 달 수입', income),
     ];
@@ -457,6 +449,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
       const Padding(
         padding: EdgeInsets.symmetric(horizontal: 8),
         child: Text(
+          '사용 가능 금액 = 선택한 달의 예상 수입 + 추가 수입 − 실제 지출. 정기 입금을 연결하면 실제 입금액을 사용합니다.\n'
           '보유 금액은 현재 계좌 잔액입니다. 적금 포함 · 카드·빚·미수 정산금 제외',
           style: TextStyle(fontSize: 12),
         ),
@@ -508,12 +501,12 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
               : Column(children: [chart, recent]);
         },
       ),
-      homePlanning(),
+      homePlanning(monthlyTotals),
       CustomCharts(app: app, month: month),
     ]);
   }
 
-  Widget homePlanning() {
+  Widget homePlanning(Map<String, int> monthlyTotals) {
     final year = month.substring(0, 4);
     final debts = app.store.all('debt');
     final borrowed = sumMoney(
@@ -538,8 +531,13 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
                 final monthly = forecastSummary(
                   month,
                   '${int.parse(month.substring(5))}월',
+                  monthlyTotals,
                 );
-                final yearly = forecastSummary(year, '$year년');
+                final yearly = forecastSummary(
+                  year,
+                  '$year년',
+                  app.service.plannedFlow(year),
+                );
                 return constraints.maxWidth >= 650
                     ? Row(
                         crossAxisAlignment: CrossAxisAlignment.start,
@@ -606,8 +604,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
     ],
   );
 
-  Widget forecastSummary(String period, String label) {
-    final totals = app.service.plannedFlow(period);
+  Widget forecastSummary(String period, String label, Map<String, int> totals) {
     final current = today().substring(0, period.length);
     final status = period.compareTo(current) < 0
         ? '실제 기록'
@@ -1088,12 +1085,6 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
             money: true,
             signed: true,
           ),
-        PromptField(
-          'liquid',
-          '사용 가능 금액에 포함',
-          initial: a?['liquid'] == false ? 'false' : 'true',
-          options: const [('true', '포함'), ('false', '제외')],
-        ),
       ],
       note:
           '적금은 전체 보유 금액에 포함됩니다. 카드 결제는 카드 계좌 지출, 카드 대금 납부는 통장 → 카드 이동으로 기록하세요.',
@@ -1107,7 +1098,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
           opening: a == null
               ? parseMoney(v['opening'] as String, signed: true)
               : 0,
-          liquid: v['liquid'] == 'true',
+          liquid: a?['liquid'] != false,
         ),
       );
     }
@@ -1668,7 +1659,11 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
       }
       for (final type in ['income', 'expense']) {
         totals['expected_regular_$type'] = items
-            .where((item) => item['type'] == type)
+            .where(
+              (item) => type == 'expense'
+                  ? app.service.countsAsFixedExpense(item)
+                  : item['type'] == type,
+            )
             .fold<int>(0, (sum, item) => sum + (item['amount'] as int));
       }
     }

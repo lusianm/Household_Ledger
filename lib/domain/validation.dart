@@ -115,6 +115,12 @@ void validateDocument(String kind, Json d) {
           ['income', 'expense', 'transfer'].contains(r['type']),
           '정기 거래 유형을 확인해 주세요.',
         );
+        if (r.containsKey('include_in_fixed_expenses')) {
+          require(
+            r['type'] == 'transfer' && r['include_in_fixed_expenses'] is bool,
+            '고정 지출 포함 설정을 확인해 주세요.',
+          );
+        }
         require(
           ['monthly', 'yearly', 'custom'].contains(r['cycle']),
           '반복 주기를 확인해 주세요.',

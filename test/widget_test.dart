@@ -94,6 +94,82 @@ void main() {
     app.dispose();
     store.close();
   });
+  testWidgets(
+    'home available amount follows monthly income and actual spending',
+    (tester) async {
+      final now = date(today());
+      final first = day(DateTime.utc(now.year, now.month));
+      final previous = day(DateTime.utc(now.year, now.month, 0));
+      final regular = {
+        'account': 'bank',
+        'start': first,
+        'effective': first,
+        'cycle': 'monthly',
+        'anchor_day': 1,
+        'anchor_month': now.month,
+      };
+      final salary = app.service.saveRule({
+        ...regular,
+        'type': 'income',
+        'amount': 400000,
+        'category_name': '급여',
+      });
+      app.service.saveRule({
+        ...regular,
+        'type': 'expense',
+        'amount': 100000,
+        'category_name': '기타',
+      });
+      app.service.saveEntry(
+        app.service.makeEntry(
+          type: 'income',
+          amount: 50000,
+          account: 'bank',
+          on: today(),
+          allocations: [app.service.allocation(50000, '기타')],
+        ),
+      );
+      app.service.saveEntry(
+        app.service.makeEntry(
+          type: 'expense',
+          amount: 5000,
+          account: 'bank',
+          on: previous,
+          allocations: [app.service.allocation(5000, '기타')],
+        ),
+      );
+      final card = find.ancestor(
+        of: find.text('사용 가능 금액'),
+        matching: find.byType(Card),
+      );
+      void expectAvailable(String amount) => expect(
+        find.descendant(of: card, matching: find.text(amount)),
+        findsOneWidget,
+      );
+
+      await tester.pumpWidget(ChagokApp(app: app));
+      await tester.pumpAndSettle();
+      expectAvailable('317,000원');
+
+      final linked = app.service.makeEntry(
+        type: 'income',
+        amount: 420000,
+        account: 'bank',
+        on: today(),
+        allocations: [app.service.allocation(420000, '급여')],
+      );
+      app.service.linkOccurrence(linked, salary, first);
+      app.service.saveEntry(linked);
+      app.changed();
+      await tester.pumpAndSettle();
+      expectAvailable('337,000원');
+
+      await tester.tap(find.byTooltip('이전 달'));
+      await tester.pumpAndSettle();
+      expectAvailable('-5,000원');
+    },
+  );
+
   testWidgets('home shows remaining debt and opens both management screens', (
     tester,
   ) async {

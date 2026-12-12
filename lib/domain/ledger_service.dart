@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import '../data/ledger_store.dart';
 import 'recurrence.dart';
 import 'value.dart';
@@ -332,6 +334,16 @@ class LedgerService {
     store.save('debt', d);
   }
 
+  bool countsAsFixedExpense(Json revision) {
+    if (revision['type'] == 'expense') return true;
+    if (revision['type'] != 'transfer') return false;
+    final included = revision['include_in_fixed_expenses'] as bool?;
+    final destination = revision['destination'] as String?;
+    return included ??
+        (destination != null &&
+            store.get('account', destination)?['kind'] == 'savings');
+  }
+
   String saveRule(Json revision, {String? ruleId}) {
     checkAccount(revision['account'] as String);
     if (revision['type'] == 'transfer') {
@@ -341,7 +353,12 @@ class LedgerService {
     final rule =
         store.get('rule', id) ??
         {'id': id, 'paused': false, 'pauses': <Json>[], 'revisions': <Json>[]};
-    revision = {...revision, 'id': uuid.v4()};
+    revision = {
+      ...revision,
+      if (revision['type'] == 'transfer')
+        'include_in_fixed_expenses': countsAsFixedExpense(revision),
+      'id': uuid.v4(),
+    };
     final revisions = rows(rule['revisions']);
     require(
       revisions.isEmpty ||
@@ -557,11 +574,32 @@ class LedgerService {
         final type = revision['type'] as String;
         final amount = revision['amount'] as int;
         totals['scheduled_$type'] = totals['scheduled_$type']! + amount;
-        if (type != 'transfer' &&
-            on.compareTo(forecastFrom) >= 0 &&
+        if (on.compareTo(forecastFrom) >= 0 &&
             !known.containsKey(occurrenceKey(rule['id'] as String, on))) {
-          totals['future_$type'] = totals['future_$type']! + amount;
+          if (type == 'income') {
+            totals['future_income'] = totals['future_income']! + amount;
+          }
+          if (countsAsFixedExpense(revision)) {
+            totals['future_expense'] = totals['future_expense']! + amount;
+          }
         }
+      }
+    }
+    // Transfers have no expense allocation. Use the linked transaction amount
+    // and the rule revision for that occurrence, assigned to its scheduled period.
+    var linkedFixedTransfers = 0;
+    for (final row in store.query(
+      '''
+      SELECT t.amount, r.body
+      FROM recurring_occurrences o
+      JOIN transactions t ON t.id=o.transaction_id
+      JOIN recurring_rule_revisions r ON r.id=o.rule_revision_id AND r.rule_id=o.rule_id
+      WHERE t.type='transfer' AND o.scheduled_on BETWEEN ? AND ?
+      ''',
+      [from, end],
+    )) {
+      if (countsAsFixedExpense(jsonDecode(row['body'] as String) as Json)) {
+        linkedFixedTransfers += row['amount'] as int;
       }
     }
     for (final type in ['income', 'expense']) {
@@ -583,7 +621,9 @@ class LedgerService {
           COALESCE(SUM(CASE WHEN assigned_on LIKE ? THEN amount END),0) assigned
         FROM linked_amounts
         ''', List.filled(4, '$period%')).single;
-      final assigned = regular['assigned'] as int;
+      final assigned =
+          (regular['assigned'] as int) +
+          (type == 'expense' ? linkedFixedTransfers : 0);
       totals['actual_$type'] = actual;
       totals['actual_regular_$type'] = assigned;
       totals['expected_regular_$type'] = assigned + totals['future_$type']!;

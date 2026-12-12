@@ -513,7 +513,8 @@ void main() {
       service.saveRule(
         rule(start: '2026-08-31', type: 'income', cycle: 'yearly', month: 8),
       );
-      service.saveRule(rule(start: '2026-07-31'));
+      final checking = service.saveAccount(name: '이체 통장');
+      service.saveRule({...rule(start: '2026-07-31'), 'destination': checking});
       service.skipOccurrence(store.get('rule', monthly)!, '2026-08-31');
       recordOccurrence(monthly, '2026-07-31');
       final july = service.plannedFlow('2026-07', asOf: '2026-07-31');
@@ -715,12 +716,67 @@ void main() {
         50000,
       );
       expect(store.balance(b), 0);
+      final forecast = service.plannedFlow('2026-01', asOf: '2026-01-12');
+      expect(forecast['future_expense'], 50000);
+      expect(forecast['available'], -50000);
       final entry = recordOccurrence(id, '2026-01-31', amount: 60000);
       expect(rows(entry['allocations']), isEmpty);
       expect(store.balance(b), 60000);
       expect(store.flow('2026', 'expense'), 0);
+      final after = service.plannedFlow('2026-01', asOf: '2026-01-31');
+      expect(after['actual_expense'], 0);
+      expect(after['actual_regular_expense'], 60000);
+      expect(after['future_expense'], 0);
+      expect(after['expected_expense'], 60000);
+      expect(after['available'], -60000);
     },
   );
+
+  test('legacy savings transfers default in and can opt out by revision', () {
+    final funding = service.saveAccount(name: '저축용 통장', liquid: false);
+    final id = service.saveRule({
+      ...rule(),
+      'account': funding,
+      'category_name': '',
+      'subcategory_name': null,
+    });
+    final legacy = store.get('rule', id)!;
+    final original = rows(legacy['revisions']).single
+      ..remove('include_in_fixed_expenses');
+    store.save('rule', {
+      ...legacy,
+      'revisions': [original],
+    });
+    expect(
+      service.plannedFlow('2026-01', asOf: '2026-01-12')['future_expense'],
+      50000,
+    );
+    recordOccurrence(id, '2026-01-31', on: '2026-02-01', amount: 60000);
+    service.saveRule({
+      ...original,
+      'effective': '2026-02-01',
+      'include_in_fixed_expenses': false,
+    }, ruleId: id);
+    expect(
+      service.plannedFlow(
+        '2026-01',
+        asOf: '2026-02-01',
+      )['expected_regular_expense'],
+      60000,
+    );
+    expect(
+      service.plannedFlow(
+        '2026-02',
+        asOf: '2026-02-01',
+      )['expected_regular_expense'],
+      0,
+    );
+    recordOccurrence(id, '2026-02-28', amount: 65000);
+    expect(
+      service.plannedFlow('2026-02', asOf: '2026-02-28')['expected_expense'],
+      0,
+    );
+  });
 
   test('future recurring income is not money already received', () {
     service.saveRule(rule(start: '2099-01-31', type: 'income'));

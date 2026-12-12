@@ -104,6 +104,8 @@ class _EntryEditorState extends State<EntryEditor> {
         'interval': '${e['interval'] ?? 1}',
         'interval_unit': e['interval_unit'] ?? 'month',
         'end': e['end'],
+        if (widget.ruleId != null && e.containsKey('include_in_fixed_expenses'))
+          'include_in_fixed_expenses': e['include_in_fixed_expenses'],
         if (!widget.copy && e['rule'] != null)
           'occurrence': occurrenceKey(
             e['rule'] as String,
@@ -310,6 +312,9 @@ class _EntryEditorState extends State<EntryEditor> {
             'type': type,
             'account': account,
             'destination': draft['destination'],
+            if (type == 'transfer' &&
+                draft.containsKey('include_in_fixed_expenses'))
+              'include_in_fixed_expenses': draft['include_in_fixed_expenses'],
             'memo': memo.text,
             'cycle': cycle,
             if (cycle == 'custom') ...{
@@ -584,6 +589,14 @@ class _EntryEditorState extends State<EntryEditor> {
                   draft['destination'] as String?,
                   accountOptions(),
                   (v) => update('destination', v),
+                ),
+              if (recurring && type == 'transfer')
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('예상 고정 지출에 포함'),
+                  subtitle: const Text('운용 가능 금액에서 차감하며 실제 납입은 계좌 이동으로 기록합니다.'),
+                  value: widget.app.service.countsAsFixedExpense(draft),
+                  onChanged: (v) => update('include_in_fixed_expenses', v),
                 ),
               if (!recurring &&
                   draft['receipt'] != true &&
