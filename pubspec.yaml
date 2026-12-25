@@ -26,6 +26,8 @@ dev_dependencies:
   test: ^1.31.1
 flutter:
   uses-material-design: true
+  assets:
+    - assets/templates/transaction_review.xlsx
   fonts:
     - family: NotoSansKR
       fonts:

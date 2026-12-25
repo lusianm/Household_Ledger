@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:csv/csv.dart';
+import 'package:csv/csv_settings_autodetection.dart';
 import 'package:excel/excel.dart';
 import '../domain/ledger_service.dart';
 import '../domain/validation.dart';
 import '../domain/value.dart';
+import 'ledger_store.dart';
 
 class ImportRow {
   final int number;
@@ -43,6 +45,12 @@ class Interchange {
     '가져오기키',
     '시간',
   ];
+  static const _requiredColumns = ['날짜', '유형', '금액', '계좌'];
+  static const _reviewColumnNames = {
+    '금액 (원)': '금액',
+    '대분류 (수정)': '대분류',
+    '소분류 (수정)': '소분류',
+  };
   String _account(String id) =>
       service.store.get('account', id)?['name'] as String? ?? id;
   List<List<dynamic>> exportRows() {
@@ -261,18 +269,36 @@ class Interchange {
           .toList();
     } else {
       data = const CsvToListConverter(
+        csvSettingsDetector: FirstOccurrenceSettingsDetector(
+          eols: ['\r\n', '\n'],
+        ),
         shouldParseNumbers: false,
       ).convert(utf8.decode(bytes).replaceFirst('\uFEFF', ''));
     }
     require(data.isNotEmpty, '파일에 내역이 없어요.');
-    final columns = data.first.map((v) => v.toString().trim()).toList();
+    final isCsv = workbook == null;
+    List<String> readColumns(List<dynamic> row) => row.map((v) {
+      final name = v.toString().trim();
+      return isCsv ? _reviewColumnNames[name] ?? name : name;
+    }).toList();
+
+    var headerIndex = 0;
+    var columns = readColumns(data.first);
+    if (isCsv &&
+        data.length >= 5 &&
+        !_requiredColumns.every(columns.contains)) {
+      headerIndex = 4;
+      columns = readColumns(data[headerIndex]);
+    }
     require(
-      ['날짜', '유형', '금액', '계좌'].every(columns.contains),
+      _requiredColumns.every(columns.contains),
       '필수 열: 날짜 / 유형 / 금액 / 계좌. 내보내기 양식을 사용해 주세요.',
     );
     final result = <ImportRow>[];
     final seen = <String>{};
-    for (var i = 1; i < data.length; i++) {
+    final csvGroups = <String, List<ImportRow>>{};
+    final occurrences = <String, int>{};
+    for (var i = headerIndex + 1; i < data.length; i++) {
       final row = data[i];
       if (row.every((v) => v.toString().trim().isEmpty)) continue;
       String cell(String name) {
@@ -280,6 +306,8 @@ class Interchange {
         return index < 0 || index >= row.length ? '' : row[index].toString();
       }
 
+      final groupName = isCsv ? cell('정산 묶음').trim() : '';
+      ImportRow imported;
       try {
         final type = {
           '수입': 'income',
@@ -288,8 +316,31 @@ class Interchange {
           '이동': 'transfer',
         }[cell('유형').trim()];
         require(type != null, '유형은 수입·지출·이동 중 하나여야 해요.');
+        final amount = parseMoney(cell('금액'));
+        final on = cell('날짜').trim();
+        final inputTime = cell('시간').trim();
+        final memo = cell('메모');
+        final accountName = cell('계좌').trim();
+        final destination = type == 'transfer' ? cell('도착계좌').trim() : '';
         final explicitId = cell('거래ID').trim();
-        final importKey = cell('가져오기키').trim();
+        var importKey = cell('가져오기키').trim();
+        if (groupName.isNotEmpty && explicitId.isEmpty && importKey.isEmpty) {
+          final signature = jsonEncode([
+            type,
+            on,
+            inputTime,
+            amount,
+            accountName,
+            memo,
+          ]);
+          // Identical transactions in the same file must remain separate on retry.
+          final occurrence = occurrences.update(
+            signature,
+            (count) => count + 1,
+            ifAbsent: () => 1,
+          );
+          importKey = 'csv-settlement/${stableId('$signature/$occurrence')}';
+        }
         final id = explicitId.isNotEmpty
             ? explicitId
             : importKey.isEmpty
@@ -328,7 +379,6 @@ class Interchange {
           return found.single['id'] as String;
         }
 
-        final amount = parseMoney(cell('금액'));
         final cat = cell('대분류'), sub = cell('소분류');
         require(
           cat.trim().isNotEmpty || sub.trim().isEmpty,
@@ -359,7 +409,6 @@ class Interchange {
             : rows(existing['allocations']).firstOrNull;
         final sameCategory =
             existing?['type'] == type && oldAllocation?['category_name'] == cat;
-        final inputTime = cell('시간').trim();
         final oldTime = existing?['time'] as String?;
         final time = !columns.contains('시간')
             ? oldTime
@@ -370,11 +419,11 @@ class Interchange {
           id: id.isEmpty ? null : id,
           type: type!,
           amount: amount,
-          account: matchAccount(cell('계좌')),
-          destination: type == 'transfer' ? matchAccount(cell('도착계좌')) : null,
-          on: cell('날짜').trim(),
+          account: matchAccount(accountName),
+          destination: type == 'transfer' ? matchAccount(destination) : null,
+          on: on,
           time: time,
-          memo: cell('메모'),
+          memo: memo,
           allocations: type == 'transfer' && cat.trim().isEmpty
               ? []
               : [
@@ -424,25 +473,118 @@ class Interchange {
                 service.store
                     .all('entry')
                     .any((e) => digest(comparable(e)) == signature);
-        result.add(
-          ImportRow(
-            i + 1,
-            entry: entry,
-            action: existing == null
-                ? '추가'
-                : digest(existing) == digest(entry)
-                ? '변경 없음'
-                : '수정',
-            baseDigest: existing == null ? null : digest(existing),
-            duplicate: duplicate,
-          ),
+        imported = ImportRow(
+          i + 1,
+          entry: entry,
+          action: existing == null
+              ? '추가'
+              : digest(existing) == digest(entry)
+              ? '변경 없음'
+              : '수정',
+          baseDigest: existing == null ? null : digest(existing),
+          duplicate: duplicate,
         );
       } catch (e) {
-        result.add(ImportRow(i + 1, error: e.toString()));
+        imported = ImportRow(i + 1, error: e.toString());
       }
+      result.add(imported);
+      if (groupName.isNotEmpty) (csvGroups[groupName] ??= []).add(imported);
     }
     if (workbook != null) _previewGroups(workbook, result);
+    if (csvGroups.isNotEmpty) _previewCsvGroups(csvGroups, result);
     return result;
+  }
+
+  void _previewCsvGroups(
+    Map<String, List<ImportRow>> groups,
+    List<ImportRow> result,
+  ) {
+    final store = service.store;
+    final existingGroups = store.all('settlement_group');
+    final owners = {
+      for (final group in existingGroups)
+        for (final id in (group['members'] as List).cast<String>()) id: group,
+    };
+    final categories =
+        store
+            .all('category')
+            .where((c) => c['type'] == 'settlement' && c['parent'] == null)
+            .toList()
+          ..sort(
+            (a, b) => (b['name'] as String).length.compareTo(
+              (a['name'] as String).length,
+            ),
+          );
+    final used = <String>{};
+    for (final MapEntry(key: name, value: memberRows) in groups.entries) {
+      for (final row in memberRows) {
+        require(
+          row.error == null,
+          '정산 “$name”의 ${row.number}행을 확인해 주세요. ${row.error}',
+        );
+        require(
+          LedgerStore.canGroup(row.entry!),
+          '정산 “$name”의 ${row.number}행은 수입·지출만 연결할 수 있어요.',
+        );
+      }
+      final entries = memberRows.map((row) => row.entry!).toList();
+      final members = entries.map((entry) => entry['id'] as String).toList()
+        ..sort();
+      require(members.every(used.add), '정산 “$name”의 거래가 중복으로 연결되어 있어요.');
+      final generatedId = stableId(
+        '${store.ledgerId}/csv-settlement/${jsonEncode([name, members])}',
+      );
+      final linkedGroups = {
+        for (final group in members.map((id) => owners[id]).nonNulls)
+          group['id']: group,
+      };
+      final old =
+          store.get('settlement_group', generatedId) ??
+          linkedGroups.values.firstOrNull;
+      if (old != null) {
+        final oldMembers = (old['members'] as List).cast<String>();
+        require(
+          old['deleted'] != true &&
+              linkedGroups.length == 1 &&
+              linkedGroups.containsKey(old['id']) &&
+              (old['id'] == generatedId || old['name'] == name) &&
+              oldMembers.length == members.length &&
+              oldMembers.toSet().containsAll(members),
+          '정산 “$name”에 이미 다른 묶음에 연결되었거나 이전 정산에서 변경된 거래가 있어요.',
+        );
+      }
+      final dates = entries.map((entry) => entry['date'] as String).toList()
+        ..sort();
+      final category = categories.where((c) {
+        final label = c['name'] as String;
+        return name == label || name.startsWith('$label ');
+      }).firstOrNull;
+      final group =
+          old ??
+          {
+            'id': generatedId,
+            'name': name,
+            'date': dates.last,
+            'category_name': category?['name'] ?? '기타',
+            'category_id': ?category?['id'],
+            'subcategory_name': null,
+            'memo': '',
+            'members': members,
+            'claims': <Json>[],
+            'closed': false,
+          };
+      validateDocument('settlement_group', group);
+      _addGroupPreview(
+        result,
+        memberRows,
+        group: group,
+        old: old,
+        number: memberRows.first.number,
+        dependencies: {
+          for (final entry in entries) 'entry/${entry['id']}': digest(entry),
+        },
+      );
+    }
   }
 
   void _previewGroups(Excel book, List<ImportRow> result) {
@@ -560,23 +702,42 @@ class Interchange {
         old == null || old['closed'] != true || digest(old) == digest(group),
         '마감된 정산입니다. 앱에서 다시 열어 주세요.',
       );
-      final preview = ImportRow(
-        index + 2,
-        kind: 'settlement_group',
-        entry: group,
-        baseDigest: old == null ? null : digest(old),
-        action: old == null
-            ? '추가'
-            : digest(old) == digest(group)
-            ? '변경 없음'
-            : '수정',
+      _addGroupPreview(
+        result,
+        memberRows,
+        group: group,
+        old: old,
+        number: index + 2,
+        dependencies: dependencies,
       );
-      preview.dependencies.addAll(dependencies);
-      for (final member in memberRows) {
-        member.dependencies['settlement_group/$id'] = digest(group);
-      }
-      result.add(preview);
     }
+  }
+
+  void _addGroupPreview(
+    List<ImportRow> result,
+    List<ImportRow> memberRows, {
+    required Json group,
+    required Json? old,
+    required int number,
+    required Map<String, String> dependencies,
+  }) {
+    final oldDigest = old == null ? null : digest(old);
+    final groupDigest = digest(group);
+    final preview = ImportRow(
+      number,
+      kind: 'settlement_group',
+      entry: group,
+      baseDigest: oldDigest,
+      action: oldDigest == null
+          ? '추가'
+          : oldDigest == groupDigest
+          ? '변경 없음'
+          : '수정',
+    )..dependencies.addAll(dependencies);
+    for (final member in memberRows) {
+      member.dependencies['settlement_group/${group['id']}'] = groupDigest;
+    }
+    result.add(preview);
   }
 
   void apply(List<ImportRow> selected) {

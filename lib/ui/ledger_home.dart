@@ -2208,6 +2208,7 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
         const Text(
           '엑셀은 일반 거래 편집·가져오기에 사용합니다. 정산·빚·설정까지 복원하려면 JSON 전체 백업을 사용하세요.',
         ),
+        const Text('내역 양식은 예시를 지운 뒤 첫 시트를 CSV UTF-8로 저장해 가져오세요.'),
         Wrap(
           spacing: 8,
           runSpacing: 8,
@@ -2223,6 +2224,10 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
             OutlinedButton(
               onPressed: importFile,
               child: const Text('엑셀·CSV 가져오기'),
+            ),
+            OutlinedButton(
+              onPressed: downloadImportTemplate,
+              child: const Text('내역 양식 다운로드'),
             ),
             OutlinedButton(
               onPressed: () => export('json'),
@@ -2353,15 +2358,43 @@ class _LedgerHomeState extends State<LedgerHome> with WidgetsBindingObserver {
         : extension == 'csv'
         ? interchange.csvBytes()
         : Uint8List.fromList(utf8.encode(jsonEncode(app.store.exportBackup())));
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: '가계부 내보내기',
+    await saveDataFile(
+      bytes,
+      title: '가계부 내보내기',
       fileName: 'chagok-${today()}.$extension',
+      extension: extension,
+    );
+  });
+
+  Future<void> downloadImportTemplate() => guarded(context, () async {
+    final template = await DefaultAssetBundle.of(
+      context,
+    ).load('assets/templates/transaction_review.xlsx');
+    await saveDataFile(
+      Uint8List.sublistView(template),
+      title: '내역 양식 다운로드',
+      fileName: '차곡 내역 양식.xlsx',
+      extension: 'xlsx',
+    );
+  });
+
+  Future<void> saveDataFile(
+    Uint8List bytes, {
+    required String title,
+    required String fileName,
+    required String extension,
+  }) async {
+    if (!mounted) return;
+    final path = await FilePicker.platform.saveFile(
+      dialogTitle: title,
+      fileName: fileName,
       type: FileType.custom,
       allowedExtensions: [extension],
       bytes: bytes,
     );
     if (path != null && mounted) message(context, '파일을 저장했어요.');
-  });
+  }
+
   Future<PlatformFile?> pickFile(List<String> extensions) async =>
       (await FilePicker.platform.pickFiles(
         type: FileType.custom,

@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:typed_data';
+import 'package:csv/csv.dart';
 import 'package:excel/excel.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:chagok/data/interchange.dart';
@@ -341,4 +343,111 @@ void main() {
       expect(store.all('settlement_group'), isEmpty);
     },
   );
+
+  test('review CSV groups same names without keys and can be reimported', () {
+    store.save('category', {
+      'id': 'mom-coupang',
+      'name': '엄마 쿠팡',
+      'type': 'settlement',
+      'parent': null,
+    });
+    const name = '엄마 쿠팡 정산 11/8';
+    final purchase = ['2026-11-08', '12:24', '지출', '2,700', '쿠팡', name];
+    final csv = const ListToCsvConverter().convert([
+      ['11월 추가 검토'],
+      [''],
+      [''],
+      [''],
+      [
+        '날짜',
+        '시간',
+        '유형',
+        '금액 (원)',
+        '메모',
+        '대분류 (수정)',
+        '소분류 (수정)',
+        '정산 묶음',
+        '확인사항',
+        '분류 근거',
+        '요청사항 (수정)',
+        '기존 대분류',
+        '기존 소분류',
+        '계좌',
+        '도착계좌',
+        'NH 입출금 (원)',
+        '거래ID',
+        '기준버전',
+        '가져오기키',
+        '원본 수정가능',
+      ],
+      for (final row in [
+        purchase,
+        purchase,
+        ['2026-11-09', '12:25', '입금', '6,000', '어머니', ' $name '],
+        ['2026-11-09', '12:26', '지출', '1,000', '개인 지출', ''],
+      ])
+        [...row.take(5), '기타', '', row.last, '', '', '', '', '', '생활'],
+    ]);
+    final bytes = Uint8List.fromList(utf8.encode('\uFEFF$csv'));
+    final io = Interchange(service);
+    final preview = io.preview(bytes, 'csv');
+    expect(preview.map((row) => row.number), [6, 7, 8, 9, 6]);
+    expect(preview.every((row) => row.error == null && !row.duplicate), isTrue);
+    final groupRow = preview.last;
+    expect(groupRow.kind, 'settlement_group');
+    expect(groupRow.entry!['name'], name);
+    expect(groupRow.entry!['date'], '2026-11-09');
+    expect(groupRow.entry!['category_id'], 'mom-coupang');
+    final members = (groupRow.entry!['members'] as List).toSet();
+    expect(members, preview.take(3).map((row) => row.entry!['id']).toSet());
+    expect(members, hasLength(3));
+    expect(
+      () => io.apply(preview.take(4).toList()),
+      throwsA(isA<LedgerException>()),
+    );
+    expect(store.all('entry'), isEmpty);
+    io.apply(preview);
+    expect(store.all('entry'), hasLength(4));
+    expect(store.all('settlement_group'), hasLength(1));
+    expect(store.flow('2026-11', 'income'), 600);
+    expect(store.flow('2026-11', 'expense'), 1000);
+    expect(store.balance(account), 99600);
+    final events = store.events.length;
+    final repeated = io.preview(bytes, 'csv');
+    expect(repeated.singleWhere((row) => row.duplicate).number, 9);
+    expect(repeated.where((row) => !row.duplicate).map((row) => row.action), [
+      '변경 없음',
+      '변경 없음',
+      '변경 없음',
+      '변경 없음',
+    ]);
+    io.apply(repeated.where((row) => !row.duplicate).toList());
+    expect(store.events.length, events);
+  });
+
+  test('CSV recognizes existing settlement members and rejects overlap', () {
+    final expense = entry('expense', 8000), income = entry('income', 9000);
+    final settled = group([expense, income]);
+    service.saveSettlement(settled);
+    final io = Interchange(service);
+    final exported = io.exportRows();
+    Uint8List csvFor(String name, {bool oneRow = false}) => Uint8List.fromList(
+      utf8.encode(
+        const ListToCsvConverter(eol: '\n').convert([
+          [...exported.first, '정산 묶음'],
+          for (final row in exported.skip(1).take(oneRow ? 1 : 2))
+            [...row, name],
+        ]),
+      ),
+    );
+
+    final preview = io.preview(csvFor(settled['name'] as String), 'csv');
+    expect(preview.every((row) => row.action == '변경 없음'), isTrue);
+    expect(preview.last.entry!['id'], settled['id']);
+    expect(
+      () => io.preview(csvFor(settled['name'] as String, oneRow: true), 'csv'),
+      throwsA(isA<LedgerException>()),
+    );
+    expect(store.all('settlement_group'), hasLength(1));
+  });
 }
